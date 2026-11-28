@@ -156,7 +156,7 @@ class ClaimRepositoryIT extends AbstractPostgresIT {
         assertThat(result.finishedAt()).isNotNull().isEqualTo(result.updatedAt());
         assertThat(result.lastError()).isNull();
         assertCleared(result);
-        assertThat(jobs.findAttempts(initial.id())).isEmpty();
+        assertThat(jobs.findAttempts(initial.id())).extracting("outcome").containsExactly("failed_retry", "succeeded");
     }
 
     @Test

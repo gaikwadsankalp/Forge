@@ -119,14 +119,18 @@ public class ClaimLoop implements SmartLifecycle {
             return;
         }
         if (!jobs.complete(job.id(), job.leaseId())) {
-            log.warn("Job {} lost its lease before completion", job.id());
+            logLeaseLoss(job, "complete");
         }
     }
 
     private void recordFailure(Job job, String error) {
         log.warn("Handler failed for job {} on attempt {}", job.id(), job.attempts());
         if (!jobs.fail(job.id(), job.leaseId(), error)) {
-            log.warn("Job {} lost its lease before failure could be recorded", job.id());
+            logLeaseLoss(job, "fail");
         }
+    }
+
+    private void logLeaseLoss(Job job, String operation) {
+        log.warn("Lease lost: operation={} job={} worker={} lease={}", operation, job.id(), workerId, job.leaseId());
     }
 }

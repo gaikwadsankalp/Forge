@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update.
 
 ## Run locally
 
@@ -53,7 +53,7 @@ Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404
 
 The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
 
-## Single-thread worker (T4)
+## Single-thread worker
 
 The worker starts by default. One platform thread visits `forge.worker.queues` (default `default`) in configured order, claiming at most one job per queue per pass. After an idle pass it waits `forge.worker.poll-min` (default 100ms). Set `forge.worker.enabled=false` for an API-only run. T4 always executes one handler at a time. The configured concurrency still sizes HikariCP and will control the runtime thread count in T9.
 
@@ -71,9 +71,45 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread. The T4 loop has no heartbeat; the context’s lease-loss supplier cannot detect loss asynchronously. Work that exceeds the lease may have its result rejected. A crash or expired lease can leave a running row unrecovered until the T7 sweeper. Production history writes, retry backoff and graceful worker draining follow in T5, T8 and T10 respectively.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread. The loop has no heartbeat and the context’s lease-loss supplier cannot detect loss asynchronously. Work that exceeds the lease may have its result rejected. A crash or expired lease can leave a running row unrecovered until the T7 sweeper. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
+
+## Fenced outcomes and attempt history (T5)
+
+A running job belongs to the current lease token. Completion and failure lock the row by job ID, running status and token. After acquiring the lock, PostgreSQL samples `clock_timestamp()` once. Ownership requires `locked_until > t`, so a worker that waits for the row lock can lose ownership during the wait. Equality is already expired, even before any sweeper changes the row.
+
+Within a `TransactionTemplate` transaction, the accepted update returns the lifetime execution number, original worker and start time, result, error and decision timestamp. The history insert consumes that row. Its `finishedAt` matches the job’s `updatedAt`, including on a retry when the job has a null `finishedAt`. A history constraint violation rolls back the whole update, preserving the running row and its original lease. The worker logs persistence failures separately from handler errors.
+
+A rejected result produces zero history rows and a warning identifying the job, worker, lease token and operation. The worker discards the stale result and continues polling. Lease-loss metrics are scheduled for T12. Fencing covers PostgreSQL job state. External side effects still require idempotent handlers under at-least-once execution.
+
+`GET /v1/jobs/{id}` returns accepted outcomes in ascending lifetime attempt number. Retry limits use the current-cycle count. History uses `total_attempts` from the claim, which can exceed the current-cycle count. Jobs executed before T5 can legitimately have missing history. T5 records new outcomes without backfilling older executions.
+
+The packaged JAR returned this history entry for an echo job on PostgreSQL 16.11.
+
+```json
+{
+  "id": 1,
+  "jobId": "207c56ff-1ca3-4951-8ae7-e498f89265e7",
+  "attemptNo": 1,
+  "workerId": "forge-f516c185-c3c8-4fbd-bf5d-3eabf4c24738",
+  "startedAt": "2026-11-28T18:00:51.828374Z",
+  "finishedAt": "2026-11-28T18:00:51.834724Z",
+  "outcome": "succeeded",
+  "error": null
+}
+```
+
+A sleep job with `{"ms":-1}` and a two-attempt budget returned these history entries in order (selected fields).
+
+| attemptNo | outcome | error |
+| ---: | --- | --- |
+| 1 | failed_retry | sleep requires a nonnegative integer ms |
+| 2 | failed_dead | sleep requires a nonnegative integer ms |
+
+Run `./mvnw -Dtest=OutcomeHistoryIT test` for token rejection, observed lock waits across expiry, forced transaction rollbacks and five repetitions of the three competing-outcome races. `./mvnw -Dtest=WorkerHistoryApiIT,SingleWorkerIT test` checks the HTTP history, worker error paths and the 1,000-job run. In PowerShell, quote the complete `-Dtest=...` argument.
+
+T5 updates three T4 history expectations. A retry followed by success now records `failed_retry, succeeded`. An exhausted two-attempt job records `failed_retry, failed_dead`. The 1,000-job run requires one `succeeded` row numbered 1 for each job, with matching execution timestamps. Claims and rejected worker writes still create zero history rows.
 
 ## Test and package
 

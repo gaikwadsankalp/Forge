@@ -17,6 +17,7 @@ import com.forge.domain.JobAttempt;
 import com.forge.domain.JobStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Repository
 public class JdbcJobRepository implements JobRepository {
@@ -57,32 +58,41 @@ public class JdbcJobRepository implements JobRepository {
     // Sample the database clock after acquiring the row lock, even after a lock wait.
     private static final String LOCK_OWNER = """
             WITH owned AS MATERIALIZED (
-                SELECT id, lease_id, locked_until FROM jobs
+                SELECT id, lease_id, locked_until, locked_by, started_at FROM jobs
                 WHERE id = :id AND status = 'running' AND lease_id = :lease
                 FOR UPDATE
             ), decision AS MATERIALIZED (
                 SELECT owned.*, clock_timestamp() AS t FROM owned
-            )
+            ), transitioned AS (
             """;
-    private static final String LIVE_OWNER = """
+    private static final String RECORD_LIVE_OUTCOME = """
             FROM decision AS d WHERE j.id = d.id AND j.status = 'running'
               AND j.lease_id = d.lease_id AND d.locked_until > d.t
+            RETURNING j.id, j.total_attempts, d.locked_by, d.started_at, d.t,
+                CASE j.status WHEN 'succeeded' THEN 'succeeded' WHEN 'ready' THEN 'failed_retry'
+                              WHEN 'dead' THEN 'failed_dead' END AS outcome,
+                j.last_error
+            )
+            INSERT INTO job_attempts (job_id, attempt_no, worker_id, started_at, finished_at, outcome, error)
+            SELECT id, total_attempts, locked_by, started_at, t, outcome, last_error FROM transitioned
             """;
     private static final String COMPLETE = LOCK_OWNER + """
             UPDATE jobs AS j SET status = 'succeeded', finished_at = d.t, updated_at = d.t,
                 last_error = NULL, lease_id = NULL, locked_by = NULL, locked_until = NULL
-            """ + LIVE_OWNER;
+            """ + RECORD_LIVE_OUTCOME;
     private static final String FAIL = LOCK_OWNER + """
             UPDATE jobs AS j SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
                 run_at = CASE WHEN attempts < max_attempts THEN d.t ELSE run_at END,
                 finished_at = CASE WHEN attempts >= max_attempts THEN d.t END, updated_at = d.t,
                 last_error = :error, lease_id = NULL, locked_by = NULL, locked_until = NULL
-            """ + LIVE_OWNER;
+            """ + RECORD_LIVE_OUTCOME;
 
     private final JdbcClient jdbc;
+    private final TransactionTemplate transactions;
 
-    public JdbcJobRepository(JdbcClient jdbc) {
+    public JdbcJobRepository(JdbcClient jdbc, TransactionTemplate transactions) {
         this.jdbc = jdbc;
+        this.transactions = transactions;
     }
 
     @Override
@@ -138,12 +148,14 @@ public class JdbcJobRepository implements JobRepository {
 
     @Override
     public boolean complete(UUID jobId, UUID leaseId) {
-        return jdbc.sql(COMPLETE).param("id", jobId).param("lease", leaseId).update() == 1;
+        return transactions.execute(tx ->
+                jdbc.sql(COMPLETE).param("id", jobId).param("lease", leaseId).update() == 1);
     }
 
     @Override
     public boolean fail(UUID jobId, UUID leaseId, String error) {
-        return jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error).update() == 1;
+        return transactions.execute(tx ->
+                jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error).update() == 1);
     }
 
     private static Job mapJob(ResultSet row, int index) throws SQLException {

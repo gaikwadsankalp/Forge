@@ -134,7 +134,7 @@ class SingleWorkerIT extends AbstractPostgresIT {
             assertThat(dead.lockedUntil()).isNull();
             assertThat(dead.lockedBy()).isNull();
         });
-        assertThat(jobs.findAttempts(bad.id())).isEmpty();
+        assertThat(jobs.findAttempts(bad.id())).extracting("outcome").containsExactly("failed_retry", "failed_dead");
         Job good = enqueue("t4-probe", "sleep", "{\"ms\":3}", 1);
         await().atMost(Duration.ofSeconds(8)).until(() -> jobs.findById(good.id()).orElseThrow().status() == JobStatus.SUCCEEDED);
     }
@@ -167,7 +167,12 @@ class SingleWorkerIT extends AbstractPostgresIT {
         assertThat(counts).containsExactly(1000, 1000, 0, 0, 0);
         assertThat(jdbc.sql("""
                 SELECT count(*) FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.queue='t4-bulk'
-                """).query(Long.class).single()).isZero();
+                """).query(Long.class).single()).isEqualTo(1000);
+        assertThat(jdbc.sql("""
+                SELECT count(DISTINCT j.id) FROM jobs j JOIN job_attempts a ON a.job_id=j.id
+                WHERE j.queue='t4-bulk' AND a.attempt_no=1 AND a.outcome='succeeded'
+                  AND a.finished_at=j.finished_at AND a.started_at=j.started_at
+                """).query(Long.class).single()).isEqualTo(1000);
         reporter.publishEntry("total/succeeded-with-valid-metadata/ready/running/dead", counts.toString());
     }
 }
