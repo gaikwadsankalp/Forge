@@ -1,0 +1,15 @@
+/target/
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+/secrets/

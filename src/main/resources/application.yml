@@ -1,0 +1,45 @@
+spring:
+  application:
+    name: forge
+  threads:
+    virtual:
+      enabled: false
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/forge
+    username: ${POSTGRES_USER:forge}
+    password: ${POSTGRES_PASSWORD:forge_dev}
+    hikari:
+      pool-name: ForgePool
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    fail-on-missing-locations: false
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+forge:
+  api:
+    enabled: true
+  worker:
+    enabled: true
+    queues: [default]
+    concurrency: 4
+    poll-min: 100ms
+    poll-max: 2s
+    drain-timeout: 20s
+  lease:
+    duration: 30s
+    # Omit heartbeat-interval to derive it from duration / 3.
+    max-runtime: 5m
+  sweeper:
+    interval: 5s
+    batch: 100
+  retry:
+    base: 2s
+    cap: 5m
+    default-max-attempts: 5
