@@ -1,5 +1,6 @@
 package com.forge.store;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -14,4 +15,7 @@ public interface JobRepository {
     Optional<Job> findByIdempotencyKey(String queue, String key);
     List<JobAttempt> findAttempts(UUID jobId);
     Optional<Job> findById(UUID id);
+    Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration);
+    boolean complete(UUID jobId, UUID leaseId);
+    boolean fail(UUID jobId, UUID leaseId, String error);
 }

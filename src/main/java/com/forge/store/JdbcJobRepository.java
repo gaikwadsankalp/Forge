@@ -3,6 +3,7 @@ package com.forge.store;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -37,6 +38,46 @@ public class JdbcJobRepository implements JobRepository {
     private static final String FIND = "SELECT " + COLUMNS + """
             FROM jobs WHERE id = :id
             """;
+
+    private static final String CLAIM = """
+            WITH next AS (
+                SELECT id FROM jobs
+                WHERE queue = :queue AND status = 'ready' AND run_at <= now()
+                ORDER BY priority DESC, run_at, id
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE jobs AS j
+            SET status = 'running', attempts = j.attempts + 1, total_attempts = j.total_attempts + 1,
+                lease_id = gen_random_uuid(), locked_by = :worker, started_at = now(),
+                locked_until = now() + CAST(:duration AS interval), updated_at = now()
+            FROM next WHERE j.id = next.id AND j.status = 'ready'
+            RETURNING j.*
+            """;
+
+    // Sample the database clock after acquiring the row lock, even after a lock wait.
+    private static final String LOCK_OWNER = """
+            WITH owned AS MATERIALIZED (
+                SELECT id, lease_id, locked_until FROM jobs
+                WHERE id = :id AND status = 'running' AND lease_id = :lease
+                FOR UPDATE
+            ), decision AS MATERIALIZED (
+                SELECT owned.*, clock_timestamp() AS t FROM owned
+            )
+            """;
+    private static final String LIVE_OWNER = """
+            FROM decision AS d WHERE j.id = d.id AND j.status = 'running'
+              AND j.lease_id = d.lease_id AND d.locked_until > d.t
+            """;
+    private static final String COMPLETE = LOCK_OWNER + """
+            UPDATE jobs AS j SET status = 'succeeded', finished_at = d.t, updated_at = d.t,
+                last_error = NULL, lease_id = NULL, locked_by = NULL, locked_until = NULL
+            """ + LIVE_OWNER;
+    private static final String FAIL = LOCK_OWNER + """
+            UPDATE jobs AS j SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
+                run_at = CASE WHEN attempts < max_attempts THEN d.t ELSE run_at END,
+                finished_at = CASE WHEN attempts >= max_attempts THEN d.t END, updated_at = d.t,
+                last_error = :error, lease_id = NULL, locked_by = NULL, locked_until = NULL
+            """ + LIVE_OWNER;
 
     private final JdbcClient jdbc;
 
@@ -87,6 +128,22 @@ public class JdbcJobRepository implements JobRepository {
                         row.getLong("id"), row.getObject("job_id", UUID.class), row.getLong("attempt_no"),
                         row.getString("worker_id"), instant(row, "started_at"), instant(row, "finished_at"),
                         row.getString("outcome"), row.getString("error"))).list();
+    }
+
+    @Override
+    public Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration) {
+        return jdbc.sql(CLAIM).param("queue", queue).param("worker", workerId)
+                .param("duration", leaseDuration.toString()).query(JdbcJobRepository::mapJob).optional();
+    }
+
+    @Override
+    public boolean complete(UUID jobId, UUID leaseId) {
+        return jdbc.sql(COMPLETE).param("id", jobId).param("lease", leaseId).update() == 1;
+    }
+
+    @Override
+    public boolean fail(UUID jobId, UUID leaseId, String error) {
+        return jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error).update() == 1;
     }
 
     private static Job mapJob(ResultSet row, int index) throws SQLException {

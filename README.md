@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. Worker execution and production attempt-history writes are planned for later tasks.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers.
 
 ## Run locally
 
@@ -35,7 +35,7 @@ $repeat = Invoke-RestMethod -Method Post -Uri $uri -ContentType 'application/jso
 Invoke-RestMethod -Uri "$uri/$($first.job.id)"
 ```
 
-`POST /v1/jobs` returns **201** with `{"created":true,"job":{…}}` and a relative `Location: /v1/jobs/{id}` for a new job. A repeated key in the same queue returns **200** with `created:false` and the original row, including its timestamps, even when the new request supplies different valid values. Different queues have independent keys. Each keyless request creates a job.
+`POST /v1/jobs` returns **201** with `{"created":true,"job":{…}}` and a relative `Location: /v1/jobs/{id}` for a new job. A repeated key in the same queue returns **200** with `created:false` and the currently persisted row, without changing its timestamps, even when the new request supplies different valid values. Different queues have independent keys. Each keyless request creates a job.
 
 | Request field | Contract |
 | --- | --- |
@@ -51,7 +51,29 @@ Omitting an optional field or supplying JSON null selects its default. `GET /v1/
 
 Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404**. These errors use `application/problem+json` with status, title, detail and instance. Set `forge.api.enabled=false` to disable both job routes.
 
-The partial unique index enforces idempotent **creation** across API processes. Future workers have at-least-once **execution** semantics and handlers must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
+The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
+
+## Single-thread worker (T4)
+
+The worker starts by default. One platform thread visits `forge.worker.queues` (default `default`) in configured order, claiming at most one job per queue per pass. After an idle pass it waits `forge.worker.poll-min` (default 100ms). Set `forge.worker.enabled=false` for an API-only run. T4 always executes one handler at a time. The configured concurrency still sizes HikariCP and will control the runtime thread count in T9.
+
+Within a queue, only ready jobs due by PostgreSQL time qualify. Higher priority wins, then earlier `run_at`, then ascending UUID. The claim CTE locks a candidate with `FOR UPDATE SKIP LOCKED`. Competing claimers skip that row while the winner changes it to running in the same statement. Each claim receives a fresh lease UUID, so two claims by the same worker have different ownership tokens. Claiming consumes a retry opportunity and starts a lifetime execution, incrementing both attempt counters atomically.
+
+The READ COMMITTED claim transaction commits before the handler starts. Other connections can see the running job and take its row lock during execution, and the handler occupies no pool connection. Completion and failure lock the matching running row and then sample PostgreSQL time. Only the current token with a strictly future deadline can commit an outcome. Success clears the lease and records the finish time. Failure preserves the error and becomes immediately eligible again until its retry budget is exhausted, when it becomes dead.
+
+To try both handlers on an isolated queue, start the application with `--forge.worker.queues=demo` and submit these JSON bodies to `POST /v1/jobs`. Poll the returned Location until the status becomes succeeded.
+
+```json
+{"queue":"demo","kind":"echo","payload":{"message":"hello"}}
+```
+
+```json
+{"queue":"demo","kind":"sleep","payload":{"ms":25}}
+```
+
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread. The T4 loop has no heartbeat; the context’s lease-loss supplier cannot detect loss asynchronously. Work that exceeds the lease may have its result rejected. A crash or expired lease can leave a running row unrecovered until the T7 sweeper. Production history writes, retry backoff and graceful worker draining follow in T5, T8 and T10 respectively.
+
+Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
 
 ## Test and package
 
@@ -91,7 +113,7 @@ The current-cycle claim count is `attempts`. The lifetime count is `total_attemp
 
 The database is named `forge`. Supply private credentials through the environment for deployments. Compose reads a local `.env` file. Export the same variables in the application shell. In PowerShell, for example, set `$env:POSTGRES_PORT = "5433"` before starting Compose and Maven. Existing PostgreSQL volumes retain their original roles and credentials. Change the database role password explicitly when rotating credentials.
 
-See `src/main/resources/application.yml` for all Forge defaults. Spring Boot accepts overrides such as `--forge.worker.queues=mail,bulk` or `--forge.lease.duration=45s` after the JAR name. At 45s the default heartbeat becomes 15s. API and worker flags reserve configuration for future run modes in the same JAR. Platform threads and graceful server shutdown are configured.
+See `src/main/resources/application.yml` for all Forge defaults. Spring Boot accepts overrides such as `--forge.worker.queues=mail,bulk` or `--forge.lease.duration=45s` after the JAR name. At 45s the default heartbeat becomes 15s. The API and worker flags independently enable the job routes and the claim loop in the same JAR. Platform threads and graceful server shutdown are configured.
 
 ## Troubleshooting
 
