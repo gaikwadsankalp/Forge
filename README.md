@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. Job processing and application tables begin in later tasks.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. The enqueue API, history writes and worker execution are planned for later tasks.
 
 ## Run locally
 
@@ -25,7 +25,7 @@ A healthy application returns HTTP 200 with a JSON body containing `"status":"UP
 
 ## Test and package
 
-Keep Compose running. The integration test boots the application against the configured PostgreSQL database and executes a query. The binding tests exercise the bundled defaults and specific overrides. Run the suite with default Forge settings.
+Start Docker. The test JVM starts its own PostgreSQL 16.11 Testcontainer on a dynamic port and runs Flyway. Surefire runs the repository and schema integration tests (including `*IT` classes) in the test phase, along with the context test. Compose is needed only when running the development application. The binding tests exercise the bundled defaults and specific overrides. Run the suite with default Forge settings.
 
 ```powershell
 .\mvnw.cmd clean test
@@ -34,11 +34,17 @@ Keep Compose running. The integration test boots the application against the con
 java -jar target/forge-0.0.1-SNAPSHOT.jar
 ```
 
+On Linux or macOS the build commands are `./mvnw clean test`, `./mvnw dependency:tree`, and `./mvnw clean verify`.
+
 Stop the first application before starting the JAR on the same port. Use Ctrl+C for graceful shutdown. `docker compose stop` stops PostgreSQL and preserves its named volume.
 
 ## Stack and configuration
 
-Java 25, Spring Boot 4.0.x, Spring Framework 7, Spring MVC, Jackson 3, JdbcClient, HikariCP, PostgreSQL 16, Flyway, Jakarta Validation, Actuator and Micrometer. Maven uses Spring Boot dependency management for JUnit Jupiter, AssertJ, Awaitility and Testcontainers PostgreSQL. T1 tests use Compose. Flyway may create its own schema-history table on first start. T1 ships zero application migrations.
+Java 25, Spring Boot 4.0.x, Spring Framework 7, Spring MVC, Jackson 3, JdbcClient, HikariCP, PostgreSQL 16, Flyway, Jakarta Validation, Actuator and Micrometer. Maven uses Spring Boot dependency management for JUnit Jupiter, AssertJ, Awaitility and Testcontainers PostgreSQL. On startup Flyway applies V1 (jobs) and V2 (job_attempts) and records their checksums in flyway_schema_history.
+
+Jobs carry a UUID, JSONB payload, scheduling and lease metadata. Running jobs require a token, worker and deadline, including while awaiting expiry recovery. Other statuses require all three fields to be null. The partial unique index scopes non-null idempotency keys by queue. The repository currently reports duplicate keys as database errors.
+
+The current-cycle claim count is `attempts`. The lifetime count is `total_attempts`. The history table reserves a unique lifetime `attempt_no` per job, so future replay can reset the retry budget and preserve prior outcomes. The five approved decisions are in [the specification amendment](docs/spec-amendment.md).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -51,7 +57,7 @@ Java 25, Spring Boot 4.0.x, Spring Framework 7, Spring MVC, Jackson 3, JdbcClien
 | FORGE_LEASE_DURATION | 30s | Lease duration used to derive the heartbeat interval |
 | FORGE_LEASE_HEARTBEATINTERVAL | duration / 3 | Explicit heartbeat interval |
 
-The database is named `forge`. Supply private credentials through the environment for deployments. Compose reads a local `.env` file. Export the same variables for the application and tests in their shell. In PowerShell, for example, set `$env:POSTGRES_PORT = "5433"` before starting Compose and Maven. Existing PostgreSQL volumes retain their original roles and credentials. Change the database role password explicitly when rotating credentials.
+The database is named `forge`. Supply private credentials through the environment for deployments. Compose reads a local `.env` file. Export the same variables in the application shell. In PowerShell, for example, set `$env:POSTGRES_PORT = "5433"` before starting Compose and Maven. Existing PostgreSQL volumes retain their original roles and credentials. Change the database role password explicitly when rotating credentials.
 
 See `src/main/resources/application.yml` for all Forge defaults. Spring Boot accepts overrides such as `--forge.worker.queues=mail,bulk` or `--forge.lease.duration=45s` after the JAR name. At 45s the default heartbeat becomes 15s. API and worker flags reserve configuration for future run modes in the same JAR. Platform threads and graceful server shutdown are configured.
 
