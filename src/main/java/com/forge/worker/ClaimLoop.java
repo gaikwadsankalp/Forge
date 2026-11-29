@@ -23,13 +23,15 @@ public class ClaimLoop implements SmartLifecycle {
     private final JobRepository jobs;
     private final List<JobHandler> handlers;
     private final ForgeProperties config;
+    private final HeartbeatManager heartbeats;
     private final TransactionTemplate claimTransaction;
     private volatile boolean running;
     private Thread thread;
 
     public ClaimLoop(JobRepository jobs, List<JobHandler> handlers, ForgeProperties config,
-                     PlatformTransactionManager transactions) {
+                     PlatformTransactionManager transactions, HeartbeatManager heartbeats) {
         this.jobs = jobs;
+        this.heartbeats = heartbeats;
         this.handlers = List.copyOf(handlers);
         this.config = config;
         this.claimTransaction = new TransactionTemplate(transactions);
@@ -41,6 +43,7 @@ public class ClaimLoop implements SmartLifecycle {
         if (running) {
             return;
         }
+        heartbeats.start();
         running = true;
         thread = Thread.ofPlatform().name(workerId).start(this::poll);
     }
@@ -97,33 +100,48 @@ public class ClaimLoop implements SmartLifecycle {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } finally {
+            heartbeats.stop();
             running = false;
         }
     }
 
     private void execute(Job job) throws InterruptedException {
-        var context = new JobContext(job.id(), job.kind(), job.payloadJson(), job.attempts(), job.leaseId(), () -> false);
+        var execution = new RunningJob(job, Thread.currentThread());
+        heartbeats.register(execution);
+        try {
+            handle(job, execution);
+        } finally {
+            heartbeats.deregister(execution);
+        }
+    }
+
+    private void handle(Job job, RunningJob execution) throws InterruptedException {
+        var context = new JobContext(job.id(), job.kind(), job.payloadJson(), job.attempts(),
+                job.leaseId(), execution::leaseLost);
         try {
             var handler = handlers.stream().filter(h -> h.kind().equals(job.kind())).findFirst()
                     .orElseThrow(() -> new IllegalArgumentException("Unknown handler kind"));
             handler.handle(context);
         } catch (InterruptedException ex) {
             try {
-                recordFailure(job, "Handler interrupted");
+                recordFailure(job, execution, "Handler interrupted");
             } finally {
                 Thread.currentThread().interrupt();
             }
             throw ex;
         } catch (Exception ex) {
-            recordFailure(job, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            recordFailure(job, execution, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
             return;
         }
-        if (!jobs.complete(job.id(), job.leaseId())) {
+        if (execution.beginOutcome() && !jobs.complete(job.id(), job.leaseId())) {
             logLeaseLoss(job, "complete");
         }
     }
 
-    private void recordFailure(Job job, String error) {
+    private void recordFailure(Job job, RunningJob execution, String error) {
+        if (!execution.beginOutcome()) {
+            return;
+        }
         log.warn("Handler failed for job {} on attempt {}", job.id(), job.attempts());
         if (!jobs.fail(job.id(), job.leaseId(), error)) {
             logLeaseLoss(job, "fail");

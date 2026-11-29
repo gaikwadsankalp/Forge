@@ -2,6 +2,9 @@ package com.forge.worker;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.forge.worker.handlers.EchoHandler;
@@ -32,6 +35,30 @@ class HandlersTest {
     @ValueSource(strings = {"{}", "{\"ms\":-1}", "{\"ms\":0.5}", "{\"ms\":\"1\"}", "{\"ms\":9223372036854775808}"})
     void rejectsInvalidMilliseconds(String payload) {
         assertThatThrownBy(() -> sleep.handle(context("sleep", payload))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void sleepReturnsCooperativelyAfterObservingLoss() throws Exception {
+        var lost = new AtomicBoolean();
+        var sleeping = new CountDownLatch(1);
+        var ctx = new JobContext(UUID.randomUUID(), "sleep", "{\"ms\":60000}", 1, UUID.randomUUID(), () -> {
+            boolean observed = lost.get();
+            sleeping.countDown();
+            return observed;
+        });
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var result = pool.submit(() -> {
+                sleep.handle(ctx);
+                return Thread.currentThread().isInterrupted();
+            });
+            try {
+                assertThat(sleeping.await(2, TimeUnit.SECONDS)).isTrue();
+                lost.set(true);
+                assertThat(result.get(2, TimeUnit.SECONDS)).isFalse();
+            } finally {
+                pool.shutdownNow();
+            }
+        }
     }
 
     @Test

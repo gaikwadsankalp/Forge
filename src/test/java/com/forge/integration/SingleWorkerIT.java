@@ -153,10 +153,11 @@ class SingleWorkerIT extends AbstractPostgresIT {
                         .query(Integer.class).single()).isEqualTo(1000));
         var workerThreads = Thread.getAllStackTraces().keySet().stream()
                 .filter(thread -> thread.getName().startsWith("forge-")).toList();
-        assertThat(workerThreads).hasSize(1);
-        assertThat(workerThreads.getFirst().isVirtual()).isFalse();
+        assertThat(workerThreads).hasSize(2).allMatch(thread -> !thread.isVirtual());
+        assertThat(workerThreads).filteredOn(thread -> thread.getName().equals("forge-heartbeat")).hasSize(1);
+        assertThat(workerThreads).filteredOn(thread -> thread.getName().matches("forge-[0-9a-f-]{36}")).hasSize(1);
         loop.stop();
-        assertThat(workerThreads.getFirst().isAlive()).isFalse();
+        assertThat(workerThreads).noneMatch(Thread::isAlive);
         var counts = jdbc.sql("""
                 SELECT count(*), count(*) FILTER (WHERE status='succeeded' AND attempts=1 AND total_attempts=1
                   AND lease_id IS NULL AND locked_by IS NULL AND locked_until IS NULL AND finished_at IS NOT NULL),

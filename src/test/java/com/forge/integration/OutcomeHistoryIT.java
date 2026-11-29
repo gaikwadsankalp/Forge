@@ -176,8 +176,8 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void lockWaitCrossingExpiryRejectsOutcome(boolean complete) throws Exception {
+    @ValueSource(strings = {"complete", "fail", "heartbeat"})
+    void lockWaitCrossingExpiryRejectsWorkerWrite(String operation) throws Exception {
         ready(2);
         try (var pool = Executors.newSingleThreadExecutor(); var blocker = dataSource.getConnection()) {
             var job = claim(Duration.ofSeconds(3));
@@ -193,7 +193,8 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
                 var result = pool.submit(() -> tx.execute(status -> {
                     jdbc.sql("SET LOCAL lock_timeout='10s'").update();
                     waitingPid.complete(jdbc.sql("SELECT pg_backend_pid()").query(Integer.class).single());
-                    return finish(job.id(), job.leaseId(), complete);
+                    return operation.equals("heartbeat") ? jobs.heartbeat(job.id(), job.leaseId(), Duration.ofSeconds(3))
+                            : finish(job.id(), job.leaseId(), operation.equals("complete"));
                 }));
                 int waiter = waitingPid.get(3, TimeUnit.SECONDS);
                 assertThat(waiter).isNotEqualTo(blockingPid);
@@ -208,6 +209,10 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
                 await().atMost(Duration.ofSeconds(5)).until(() -> jdbc.sql("""
                         SELECT locked_until <= clock_timestamp() FROM jobs WHERE id=:id
                         """).param("id", job.id()).query(Boolean.class).single());
+                var releaseTime = jdbc.sql("SELECT clock_timestamp()").query(java.time.OffsetDateTime.class).single();
+                org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                        "Observed live lock wait: operation={} blocker={} waiter={} deadline={} releaseAfter={}",
+                        operation, blockingPid, waiter, job.lockedUntil(), releaseTime);
                 blocker.rollback();
                 assertThat(result.get(3, TimeUnit.SECONDS)).isFalse();
                 assertThat(jobs.findById(job.id())).contains(job);

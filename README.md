@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers.
 
 ## Run locally
 
@@ -71,7 +71,7 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread. The loop has no heartbeat and the context’s lease-loss supplier cannot detect loss asynchronously. Work that exceeds the lease may have its result rejected. A crash or expired lease can leave a running row unrecovered until the T7 sweeper. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread and closes the heartbeat scheduler. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
 
@@ -110,6 +110,38 @@ A sleep job with `{"ms":-1}` and a two-attempt budget returned these history ent
 Run `./mvnw -Dtest=OutcomeHistoryIT test` for token rejection, observed lock waits across expiry, forced transaction rollbacks and five repetitions of the three competing-outcome races. `./mvnw -Dtest=WorkerHistoryApiIT,SingleWorkerIT test` checks the HTTP history, worker error paths and the 1,000-job run. In PowerShell, quote the complete `-Dtest=...` argument.
 
 T5 updates three T4 history expectations. A retry followed by success now records `failed_retry, succeeded`. An exhausted two-attempt job records `failed_retry, failed_dead`. The 1,000-job run requires one `succeeded` row numbered 1 for each job, with matching execution timestamps. Claims and rejected worker writes still create zero history rows.
+
+## Heartbeats and lease loss (T6)
+
+After a claim commits, the worker registers a fresh `RunningJob` for that lease token. One shared platform thread runs `HeartbeatManager`, which renews active executions at a fixed delay. Handlers run outside database transactions. With `forge.worker.enabled=false`, the scheduler stays off.
+
+A heartbeat locks the running row by job ID and token, then samples the PostgreSQL clock once. A strictly future deadline permits renewal. The database sets `updated_at` to the decision time and `locked_until` to that time plus the lease duration. Equality is expired. Heartbeats cannot revive expired leases. Renewal preserves the token, counters and attempt history.
+
+If PostgreSQL rejects renewal, the manager stops renewing that execution. Its handler can observe `ctx.leaseLost().get()` and return. The sleep handler checks at intervals of up to 100 ms. Other handlers choose when to check. The worker discards a confirmed-stale result and deregisters the execution after outcome processing. Completion and failure still check ownership in PostgreSQL. A database exception leaves ownership uncertain. The scheduler logs it, continues with other executions and retries on a later tick. If the outage lasts past expiry, the next renewal is rejected.
+
+The default lease is 30s. The default heartbeat interval is one third of the configured duration (10s at the default). Both durations must be positive and the interval must be shorter than the lease. To observe multiple renewals, start the packaged application against Compose PostgreSQL with a fresh queue and submit a five-second sleep:
+
+```sh
+java -jar target/forge-0.0.1-SNAPSHOT.jar --forge.worker.queues=t6-demo --forge.lease.duration=1500ms --forge.lease.heartbeat-interval=250ms
+```
+
+```sh
+curl -i -H 'Content-Type: application/json' http://localhost:8080/v1/jobs \
+  -d '{"queue":"t6-demo","kind":"sleep","payload":{"ms":5000}}'
+```
+
+Poll the returned `Location` while the job runs. The same token receives successive deadlines. After success, the lease fields are null and history contains one succeeded attempt.
+
+Expired jobs await automatic recovery in T7. Maximum-runtime enforcement is pending T10. Until then, a stalled handler may keep its lease while the scheduler can renew it. Forge provides at-least-once delivery. Exactly-once execution is unavailable, and external side effects require idempotent handlers.
+
+Run the focused PostgreSQL, scheduler, handler and regression checks with:
+
+```sh
+./mvnw '-Dtest=HeartbeatRepositoryIT,HeartbeatManagerTest,HeartbeatWorkerIT,HandlersTest' test
+./mvnw '-Dtest=OutcomeHistoryIT#lockWaitCrossingExpiryRejectsWorkerWrite,SingleWorkerIT#drainsOneThousandJobs' test
+```
+
+`HeartbeatRepositoryIT` repeats all three heartbeat/outcome races five times, forcing both lock orders. The post-lock expiry test observes the waiting PostgreSQL backend before the deadline. The worker integration tests observe successive database deadlines during a long sleep and replace a token while a cooperative handler is running.
 
 ## Test and package
 

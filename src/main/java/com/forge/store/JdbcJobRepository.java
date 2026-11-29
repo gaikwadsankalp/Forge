@@ -63,11 +63,17 @@ public class JdbcJobRepository implements JobRepository {
                 FOR UPDATE
             ), decision AS MATERIALIZED (
                 SELECT owned.*, clock_timestamp() AS t FROM owned
-            ), transitioned AS (
+            )
             """;
-    private static final String RECORD_LIVE_OUTCOME = """
+    private static final String LIVE_OWNER = """
             FROM decision AS d WHERE j.id = d.id AND j.status = 'running'
               AND j.lease_id = d.lease_id AND d.locked_until > d.t
+            """;
+    private static final String HEARTBEAT = LOCK_OWNER + """
+            UPDATE jobs AS j SET locked_until = d.t + make_interval(secs => :leaseSeconds), updated_at = d.t
+            """ + LIVE_OWNER + " RETURNING j.id";
+    private static final String OUTCOME = LOCK_OWNER + ", transitioned AS (";
+    private static final String RECORD_LIVE_OUTCOME = LIVE_OWNER + """
             RETURNING j.id, j.total_attempts, d.locked_by, d.started_at, d.t,
                 CASE j.status WHEN 'succeeded' THEN 'succeeded' WHEN 'ready' THEN 'failed_retry'
                               WHEN 'dead' THEN 'failed_dead' END AS outcome,
@@ -76,11 +82,11 @@ public class JdbcJobRepository implements JobRepository {
             INSERT INTO job_attempts (job_id, attempt_no, worker_id, started_at, finished_at, outcome, error)
             SELECT id, total_attempts, locked_by, started_at, t, outcome, last_error FROM transitioned
             """;
-    private static final String COMPLETE = LOCK_OWNER + """
+    private static final String COMPLETE = OUTCOME + """
             UPDATE jobs AS j SET status = 'succeeded', finished_at = d.t, updated_at = d.t,
                 last_error = NULL, lease_id = NULL, locked_by = NULL, locked_until = NULL
             """ + RECORD_LIVE_OUTCOME;
-    private static final String FAIL = LOCK_OWNER + """
+    private static final String FAIL = OUTCOME + """
             UPDATE jobs AS j SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
                 run_at = CASE WHEN attempts < max_attempts THEN d.t ELSE run_at END,
                 finished_at = CASE WHEN attempts >= max_attempts THEN d.t END, updated_at = d.t,
@@ -144,6 +150,13 @@ public class JdbcJobRepository implements JobRepository {
     public Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration) {
         return jdbc.sql(CLAIM).param("queue", queue).param("worker", workerId)
                 .param("duration", leaseDuration.toString()).query(JdbcJobRepository::mapJob).optional();
+    }
+
+    @Override
+    public boolean heartbeat(UUID jobId, UUID leaseId, Duration leaseDuration) {
+        double seconds = leaseDuration.getSeconds() + leaseDuration.getNano() / 1_000_000_000d;
+        return jdbc.sql(HEARTBEAT).param("id", jobId).param("lease", leaseId)
+                .param("leaseSeconds", seconds).query(UUID.class).optional().isPresent();
     }
 
     @Override
