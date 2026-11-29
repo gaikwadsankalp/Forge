@@ -16,6 +16,7 @@ public interface JobRepository {
     List<JobAttempt> findAttempts(UUID jobId);
     Optional<Job> findById(UUID id);
     Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration);
+    int sweepExpired(int batchSize);
     boolean heartbeat(UUID jobId, UUID leaseId, Duration leaseDuration);
     boolean complete(UUID jobId, UUID leaseId);
     boolean fail(UUID jobId, UUID leaseId, String error);

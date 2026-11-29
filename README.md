@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history.
 
 ## Run locally
 
@@ -71,7 +71,7 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts and joins the polling thread and closes the heartbeat scheduler. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts the polling thread and waits for it and both scheduler threads to exit. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
 
@@ -132,7 +132,7 @@ curl -i -H 'Content-Type: application/json' http://localhost:8080/v1/jobs \
 
 Poll the returned `Location` while the job runs. The same token receives successive deadlines. After success, the lease fields are null and history contains one succeeded attempt.
 
-Expired jobs await automatic recovery in T7. Maximum-runtime enforcement is pending T10. Until then, a stalled handler may keep its lease while the scheduler can renew it. Forge provides at-least-once delivery. Exactly-once execution is unavailable, and external side effects require idempotent handlers.
+Maximum-runtime enforcement is pending T10. Until then, a stalled handler may keep its lease while the scheduler can renew it. Forge provides at-least-once delivery. Exactly-once execution is unavailable, and external side effects require idempotent handlers.
 
 Run the focused PostgreSQL, scheduler, handler and regression checks with:
 
@@ -142,6 +142,32 @@ Run the focused PostgreSQL, scheduler, handler and regression checks with:
 ```
 
 `HeartbeatRepositoryIT` repeats all three heartbeat/outcome races five times, forcing both lock orders. The post-lock expiry test observes the waiting PostgreSQL backend before the deadline. The worker integration tests observe successive database deadlines during a long sleep and replace a token while a cooperative handler is running.
+
+## Expired leases and crash recovery (T7)
+
+Every enabled worker runs one `LeaseSweeper` on a dedicated platform thread, independently of heartbeats. It sweeps **all queues in the database**, including queues this worker does not consume. The first pass starts after `forge.sweeper.interval` (default 5s). Each subsequent pass starts one interval after the previous pass finishes. Each pass processes at most `forge.sweeper.batch` jobs (default 100). For example, pass `--forge.sweeper.interval=1s --forge.sweeper.batch=20` to the JAR. Both settings must be positive. An API-only process with `forge.worker.enabled=false` starts neither scheduler.
+
+Each pass opens a READ COMMITTED transaction. PostgreSQL selects expired running rows in deadline order using the existing expiry index predicate and `FOR UPDATE SKIP LOCKED`. The locks stay held to commit. Independent sweepers can divide the work, and a busy row can be picked up on a later pass. The interval, backlog and competing row locks affect recovery latency.
+
+For each locked candidate, the update rechecks the running state, the observed token and `locked_until <= statement_timestamp()`. PostgreSQL supplies all lease times. Equality is expired, and a heartbeat cannot resurrect an expired lease.
+
+| Current-cycle budget | Recovered job |
+| --- | --- |
+| `attempts < max_attempts` | Ready immediately. `run_at` is the recovery time and `finished_at` is null. |
+| `attempts >= max_attempts` | Dead. `finished_at` is the recovery time. |
+
+Both transitions clear the lease, set `last_error` to `lease expired` and preserve both counters. Each accepted update inserts one `lease_expired` history row with the original worker, start time and lifetime attempt number. Its finish time matches the job update. A history conflict rolls back the entire batch. A later scheduled pass can retry a database failure. Reclaiming a ready job generates a fresh token and increments both counters.
+
+In the simulated crash integration test, worker A stays inside a blocking handler after its last heartbeat. The test waits for expiry on the database clock. The scheduled sweeper requeues attempt 1, worker B claims and completes attempt 2, and A's late result is rejected. The same job has exactly two ordered outcomes, `lease_expired` and `succeeded`. External side effects still require idempotent handlers under at-least-once delivery. A stalled handler that keeps renewing can retain its lease until T10 adds maximum-runtime enforcement. Exponential backoff and dead-letter replay remain pending T8.
+
+Run the focused checks with Docker available.
+
+```sh
+./mvnw '-Dtest=SweepRepositoryIT,SweepConcurrencyIT' test
+./mvnw '-Dtest=CrashRecoveryIT,LeaseSweeperTest,SingleWorkerIT#drainsOneThousandJobs' test
+```
+
+The concurrency suite holds locks on separate PostgreSQL connections and repeats the two-sweeper and heartbeat races five times. The T7 database tests use separate schemas in Testcontainers so global sweeps cannot consume fixtures from the earlier phases.
 
 ## Test and package
 

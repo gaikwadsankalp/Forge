@@ -2,11 +2,9 @@ package com.forge.worker;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 import com.forge.config.ForgeProperties;
+import com.forge.reliability.FixedDelayTask;
 import com.forge.store.JobRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,28 +18,19 @@ public class HeartbeatManager {
     private final Set<RunningJob> executions = ConcurrentHashMap.newKeySet();
     private final JobRepository jobs;
     private final ForgeProperties.Lease lease;
-    private ScheduledExecutorService scheduler;
+    private final FixedDelayTask task = new FixedDelayTask("forge-heartbeat");
 
     public HeartbeatManager(JobRepository jobs, ForgeProperties config) {
         this.jobs = jobs;
         this.lease = config.lease();
     }
 
-    synchronized void start() {
-        if (scheduler != null) {
-            return;
-        }
-        scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("forge-heartbeat").factory());
-        long interval = TimeUnit.NANOSECONDS.convert(lease.heartbeatInterval());
-        scheduler.scheduleWithFixedDelay(this::renewActive, interval, interval, TimeUnit.NANOSECONDS);
+    void start() {
+        task.start(lease.heartbeatInterval(), this::renewActive);
     }
 
-    synchronized void stop() {
-        if (scheduler != null) {
-            scheduler.shutdownNow();
-            scheduler.close();
-            scheduler = null;
-        }
+    void stop() {
+        task.stop();
     }
 
     void register(RunningJob execution) {

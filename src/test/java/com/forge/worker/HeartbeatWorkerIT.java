@@ -31,7 +31,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.queues=t6-handler",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.worker.queues=t6-handler",
         "forge.worker.poll-min=15ms", "forge.lease.duration=1500ms", "forge.lease.heartbeat-interval=250ms"})
 @Import(HeartbeatWorkerIT.Handlers.class)
 @DirtiesContext
@@ -75,7 +75,8 @@ class HeartbeatWorkerIT extends AbstractPostgresIT {
     void stop() {
         var threads = Thread.getAllStackTraces().keySet().stream()
                 .filter(t -> t.getName().startsWith("forge-")).toList();
-        assertThat(threads).hasSize(2);
+        assertThat(threads).hasSize(3);
+        assertThat(threads).filteredOn(t -> t.getName().equals("forge-sweeper")).hasSize(1);
         loop.stop();
         assertThat(threads).noneMatch(Thread::isAlive);
     }

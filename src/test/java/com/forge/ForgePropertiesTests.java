@@ -4,6 +4,8 @@ import java.time.Duration;
 
 import com.forge.config.ForgeProperties;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.validation.BindValidationException;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
@@ -59,6 +61,14 @@ class ForgePropertiesTests {
         runner.withPropertyValues("forge.lease.duration=45s", "forge.lease.heartbeat-interval=8s")
                 .run(context -> assertThat(context.getBean(ForgeProperties.class).lease().heartbeatInterval())
                         .isEqualTo(Duration.ofSeconds(8)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"forge.sweeper.interval=0s", "forge.sweeper.interval=-1s",
+            "forge.sweeper.batch=0", "forge.sweeper.batch=-1"})
+    void rejectsNonPositiveSweeperSettings(String override) {
+        runner.withPropertyValues(override).run(context ->
+                assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class));
     }
 
     @Test

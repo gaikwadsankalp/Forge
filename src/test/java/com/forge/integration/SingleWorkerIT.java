@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 @Import(SingleWorkerIT.Handlers.class)
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.queues=t4-bulk,t4-probe",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.worker.queues=t4-bulk,t4-probe",
         "forge.worker.poll-min=20ms", "logging.level.com.forge.worker.handlers.EchoHandler=WARN"})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class SingleWorkerIT extends AbstractPostgresIT {
@@ -153,7 +153,8 @@ class SingleWorkerIT extends AbstractPostgresIT {
                         .query(Integer.class).single()).isEqualTo(1000));
         var workerThreads = Thread.getAllStackTraces().keySet().stream()
                 .filter(thread -> thread.getName().startsWith("forge-")).toList();
-        assertThat(workerThreads).hasSize(2).allMatch(thread -> !thread.isVirtual());
+        assertThat(workerThreads).hasSize(3).allMatch(thread -> !thread.isVirtual());
+        assertThat(workerThreads).filteredOn(thread -> thread.getName().equals("forge-sweeper")).hasSize(1);
         assertThat(workerThreads).filteredOn(thread -> thread.getName().equals("forge-heartbeat")).hasSize(1);
         assertThat(workerThreads).filteredOn(thread -> thread.getName().matches("forge-[0-9a-f-]{36}")).hasSize(1);
         loop.stop();

@@ -17,6 +17,7 @@ import com.forge.domain.JobAttempt;
 import com.forge.domain.JobStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Repository
@@ -93,12 +94,39 @@ public class JdbcJobRepository implements JobRepository {
                 last_error = :error, lease_id = NULL, locked_by = NULL, locked_until = NULL
             """ + RECORD_LIVE_OUTCOME;
 
+    private static final String SELECT_EXPIRED = """
+            SELECT id, lease_id, locked_by FROM jobs
+            WHERE status = 'running' AND locked_until <= now()
+            ORDER BY locked_until LIMIT :batch FOR UPDATE SKIP LOCKED
+            """;
+    private static final String RECOVER = """
+            WITH recovered AS (
+                UPDATE jobs
+                SET status = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'dead' END,
+                    run_at = CASE WHEN attempts < max_attempts THEN statement_timestamp() ELSE run_at END,
+                    finished_at = CASE WHEN attempts >= max_attempts THEN statement_timestamp() END,
+                    updated_at = statement_timestamp(), last_error = 'lease expired',
+                    lease_id = NULL, locked_by = NULL, locked_until = NULL
+                WHERE id = :id AND status = 'running' AND lease_id = :observedLease
+                  AND locked_until <= statement_timestamp()
+                RETURNING id, total_attempts, started_at, updated_at
+            )
+            INSERT INTO job_attempts (job_id, attempt_no, worker_id, started_at, finished_at, outcome, error)
+            SELECT id, total_attempts, :worker, started_at, updated_at, 'lease_expired', 'lease expired'
+            FROM recovered
+            """;
+
+    private record ExpiredLease(UUID id, UUID token, String worker) {}
+
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
+    private final TransactionTemplate sweepTransaction;
 
     public JdbcJobRepository(JdbcClient jdbc, TransactionTemplate transactions) {
         this.jdbc = jdbc;
         this.transactions = transactions;
+        this.sweepTransaction = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        this.sweepTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
     @Override
@@ -150,6 +178,21 @@ public class JdbcJobRepository implements JobRepository {
     public Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration) {
         return jdbc.sql(CLAIM).param("queue", queue).param("worker", workerId)
                 .param("duration", leaseDuration.toString()).query(JdbcJobRepository::mapJob).optional();
+    }
+
+    @Override
+    public int sweepExpired(int batchSize) {
+        return sweepTransaction.execute(tx -> {
+            var candidates = jdbc.sql(SELECT_EXPIRED).param("batch", batchSize).query((row, index) ->
+                    new ExpiredLease(row.getObject("id", UUID.class), row.getObject("lease_id", UUID.class),
+                            row.getString("locked_by"))).list();
+            int recovered = 0;
+            for (var lease : candidates) {
+                recovered += jdbc.sql(RECOVER).param("id", lease.id()).param("observedLease", lease.token())
+                        .param("worker", lease.worker()).update();
+            }
+            return recovered;
+        });
     }
 
     @Override

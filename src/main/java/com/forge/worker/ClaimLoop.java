@@ -5,6 +5,7 @@ import java.util.UUID;
 
 import com.forge.config.ForgeProperties;
 import com.forge.domain.Job;
+import com.forge.reliability.LeaseSweeper;
 import com.forge.store.JobRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,14 +25,16 @@ public class ClaimLoop implements SmartLifecycle {
     private final List<JobHandler> handlers;
     private final ForgeProperties config;
     private final HeartbeatManager heartbeats;
+    private final LeaseSweeper sweeper;
     private final TransactionTemplate claimTransaction;
     private volatile boolean running;
     private Thread thread;
 
     public ClaimLoop(JobRepository jobs, List<JobHandler> handlers, ForgeProperties config,
-                     PlatformTransactionManager transactions, HeartbeatManager heartbeats) {
+                     PlatformTransactionManager transactions, HeartbeatManager heartbeats, LeaseSweeper sweeper) {
         this.jobs = jobs;
         this.heartbeats = heartbeats;
+        this.sweeper = sweeper;
         this.handlers = List.copyOf(handlers);
         this.config = config;
         this.claimTransaction = new TransactionTemplate(transactions);
@@ -44,6 +47,7 @@ public class ClaimLoop implements SmartLifecycle {
             return;
         }
         heartbeats.start();
+        sweeper.start();
         running = true;
         thread = Thread.ofPlatform().name(workerId).start(this::poll);
     }
@@ -100,6 +104,7 @@ public class ClaimLoop implements SmartLifecycle {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } finally {
+            sweeper.stop();
             heartbeats.stop();
             running = false;
         }
