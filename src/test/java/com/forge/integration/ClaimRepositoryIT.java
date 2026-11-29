@@ -15,7 +15,7 @@ import com.forge.domain.Job;
 import com.forge.domain.JobStatus;
 import com.forge.reliability.LeaseSweeper;
 import com.forge.store.JobRepository;
-import com.forge.worker.ClaimLoop;
+import com.forge.worker.WorkerRuntime;
 import com.forge.worker.HeartbeatManager;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -43,7 +43,7 @@ class ClaimRepositoryIT extends AbstractPostgresIT {
 
     @Test
     void disabledWorkerIsAbsent(@Autowired ApplicationContext context) {
-        assertThat(context.getBeansOfType(ClaimLoop.class)).isEmpty();
+        assertThat(context.getBeansOfType(WorkerRuntime.class)).isEmpty();
         assertThat(context.getBeansOfType(HeartbeatManager.class)).isEmpty();
         assertThat(context.getBeansOfType(LeaseSweeper.class)).isEmpty();
     }

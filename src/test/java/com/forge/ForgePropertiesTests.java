@@ -71,6 +71,13 @@ class ForgePropertiesTests {
                 assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void rejectsNonPositiveConcurrency(int concurrency) {
+        runner.withPropertyValues("forge.worker.concurrency=" + concurrency).run(context ->
+                assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class));
+    }
+
     @Test
     void rejectsReversedPollBounds() {
         runner.withPropertyValues("forge.worker.poll-min=3s").run(context ->

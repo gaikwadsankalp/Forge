@@ -31,14 +31,14 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.worker.queues=t6-handler",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.concurrency=1", "forge.sweeper.interval=1h", "forge.worker.queues=t6-handler",
         "forge.worker.poll-min=15ms", "forge.lease.duration=1500ms", "forge.lease.heartbeat-interval=250ms"})
 @Import(HeartbeatWorkerIT.Handlers.class)
 @DirtiesContext
 class HeartbeatWorkerIT extends AbstractPostgresIT {
     private static final Duration LEASE = Duration.ofMillis(1500);
     private static final Duration TIMEOUT = Duration.ofSeconds(12);
-    @Autowired ClaimLoop loop;
+    @Autowired WorkerRuntime runtime;
     @Autowired JobRepository jobs;
     @Autowired JdbcClient jdbc;
     @Autowired Probe probe;
@@ -77,13 +77,13 @@ class HeartbeatWorkerIT extends AbstractPostgresIT {
                 .filter(t -> t.getName().startsWith("forge-")).toList();
         assertThat(threads).hasSize(3);
         assertThat(threads).filteredOn(t -> t.getName().equals("forge-sweeper")).hasSize(1);
-        loop.stop();
+        runtime.stop();
         assertThat(threads).noneMatch(Thread::isAlive);
     }
 
     @Test
     void sleepStaysLiveBeyondOriginalDeadline() {
-        loop.start();
+        runtime.start();
         var job = enqueue("sleep", "{\"ms\":5000}");
         // Read the actual row returned by the claim, even if the first tick has already renewed it.
         var registered = ArgumentCaptor.forClass(RunningJob.class);
@@ -130,7 +130,7 @@ class HeartbeatWorkerIT extends AbstractPostgresIT {
 
     @Test
     void confirmedLossReachesHandlerAndWorkerContinues() throws Exception {
-        loop.start();
+        runtime.start();
         var old = enqueue("loss-probe", "{}");
         var ctx = probe.entered.get(5, TimeUnit.SECONDS);
         assertThat(ctx.leaseLost().get()).isFalse();

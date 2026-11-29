@@ -11,6 +11,7 @@ import com.forge.domain.JobStatus;
 import com.forge.service.EnqueueService;
 import com.forge.store.JobRepository;
 import com.forge.worker.ClaimLoop;
+import com.forge.worker.WorkerRuntime;
 import com.forge.worker.JobContext;
 import com.forge.worker.JobHandler;
 import org.junit.jupiter.api.AfterEach;
@@ -29,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 @Import(SingleWorkerIT.Handlers.class)
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t4-bulk,t4-probe",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.concurrency=1", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t4-bulk,t4-probe",
         "forge.worker.poll-min=20ms", "logging.level.com.forge.worker.handlers.EchoHandler=WARN"})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class SingleWorkerIT extends AbstractPostgresIT {
@@ -67,7 +68,7 @@ class SingleWorkerIT extends AbstractPostgresIT {
         }
     }
 
-    @Autowired ClaimLoop loop;
+    @Autowired WorkerRuntime runtime;
     @Autowired Probe probe;
     @Autowired EnqueueService enqueue;
     @Autowired JobRepository jobs;
@@ -75,8 +76,8 @@ class SingleWorkerIT extends AbstractPostgresIT {
 
     @AfterEach
     void stop() {
-        loop.stop();
-        assertThat(loop.isRunning()).isFalse();
+        runtime.stop();
+        assertThat(runtime.isRunning()).isFalse();
     }
 
     private Job enqueue(String queue, String kind, String payload, int max) {
@@ -85,18 +86,18 @@ class SingleWorkerIT extends AbstractPostgresIT {
 
     @Test
     void idleLoopSleepsAndStops() {
-        loop.start();
+        runtime.start();
         await().atMost(Duration.ofSeconds(5)).until(() -> Thread.getAllStackTraces().entrySet().stream()
                 .anyMatch(entry -> entry.getKey().getState() == Thread.State.TIMED_WAITING
                         && java.util.Arrays.stream(entry.getValue()).anyMatch(frame ->
-                        frame.getClassName().equals(ClaimLoop.class.getName()) && frame.getMethodName().equals("poll"))));
-        loop.stop();
-        assertThat(loop.isRunning()).isFalse();
+                        frame.getClassName().equals(ClaimLoop.class.getName()) && frame.getMethodName().equals("run"))));
+        runtime.stop();
+        assertThat(runtime.isRunning()).isFalse();
     }
 
     @Test
     void handlerRunsOnOnePlatformThreadAfterClaimHasCommitted() throws Exception {
-        loop.start();
+        runtime.start();
         Job job = enqueue("t4-probe", "probe", "{}", 1);
         try {
             assertThat(probe.entered.await(8, TimeUnit.SECONDS)).isTrue();
@@ -115,13 +116,13 @@ class SingleWorkerIT extends AbstractPostgresIT {
             probe.release.countDown();
         }
         await().atMost(Duration.ofSeconds(8)).until(() -> jobs.findById(job.id()).orElseThrow().status() == JobStatus.SUCCEEDED);
-        loop.stop();
+        runtime.stop();
         assertThat(probe.thread.isAlive()).isFalse();
     }
 
     @Test
     void failureRetriesToExhaustionAndPollingContinues() {
-        loop.start();
+        runtime.start();
         Job bad = enqueue("t4-probe", "sleep", "{\"ms\":-1}", 2);
         await().atMost(Duration.ofSeconds(8)).untilAsserted(() -> {
             var dead = jobs.findById(bad.id()).orElseThrow();
@@ -141,13 +142,13 @@ class SingleWorkerIT extends AbstractPostgresIT {
 
     @Test
     void drainsOneThousandJobs(TestReporter reporter) {
-        loop.stop();
+        runtime.stop();
         for (int i = 0; i < 1000; i++) {
             enqueue("t4-bulk", "echo", "{}", 2);
         }
         assertThat(jdbc.sql("SELECT count(*) FROM jobs WHERE queue='t4-bulk' AND status='ready'")
                 .query(Integer.class).single()).isEqualTo(1000);
-        loop.start();
+        runtime.start();
         await().atMost(Duration.ofSeconds(90)).untilAsserted(() ->
                 assertThat(jdbc.sql("SELECT count(*) FROM jobs WHERE queue='t4-bulk' AND status='succeeded'")
                         .query(Integer.class).single()).isEqualTo(1000));
@@ -156,8 +157,8 @@ class SingleWorkerIT extends AbstractPostgresIT {
         assertThat(workerThreads).hasSize(3).allMatch(thread -> !thread.isVirtual());
         assertThat(workerThreads).filteredOn(thread -> thread.getName().equals("forge-sweeper")).hasSize(1);
         assertThat(workerThreads).filteredOn(thread -> thread.getName().equals("forge-heartbeat")).hasSize(1);
-        assertThat(workerThreads).filteredOn(thread -> thread.getName().matches("forge-[0-9a-f-]{36}")).hasSize(1);
-        loop.stop();
+        assertThat(workerThreads).filteredOn(thread -> thread.getName().matches("forge-[0-9a-f-]{36}-worker-1")).hasSize(1);
+        runtime.stop();
         assertThat(workerThreads).noneMatch(Thread::isAlive);
         var counts = jdbc.sql("""
                 SELECT count(*), count(*) FILTER (WHERE status='succeeded' AND attempts=1 AND total_attempts=1

@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling.
 
 ## Run locally
 
@@ -53,9 +53,15 @@ Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404
 
 The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
 
-## Single-thread worker
+## Worker runtime (T9)
 
-The worker starts by default. One platform thread visits `forge.worker.queues` (default `default`) in configured order, claiming at most one job per queue per pass. After an idle pass it waits `forge.worker.poll-min` (default 100ms). Set `forge.worker.enabled=false` for an API-only run. T4 always executes one handler at a time. The configured concurrency still sizes HikariCP and will control the runtime thread count in T9.
+Each enabled `WorkerRuntime` starts one heartbeat scheduler and one global lease sweeper, then a fixed pool of `forge.worker.concurrency` platform threads (default 4). Each thread runs one persistent `ClaimLoop`, claims a single job and executes it before polling again. Its name includes the runtime UUID and thread number and is stored in `locked_by`. Set concurrency to 1 for serial execution, or `forge.worker.enabled=false` for API-only operation.
+
+Loops start at staggered positions in `forge.worker.queues` (default `default`). After every queue visit, the cursor advances and wraps in configured order. A busy queue can supply one job per visit. Ordering applies within each queue.
+
+After a complete empty pass, a loop sleeps for `forge.worker.poll-min` (default 100ms). Subsequent idle passes double the upper bound up to `forge.worker.poll-max` (default 2s). Jitter selects a delay in the upper half of the window while respecting the configured minimum. A repository error also triggers an interruptible wait. Each loop resets its backoff on a successful claim. These waits leave the persisted retry schedule untouched.
+
+`JobExecutor` registers each committed claim with the shared heartbeat manager and deregisters that execution after its fenced outcome. The immutable `HandlerRegistry` indexes Spring-managed handlers by kind and rejects blank or duplicate registrations at startup. An unknown kind can be enqueued and becomes a permanent failure at execution.
 
 Within a queue, only ready jobs due by PostgreSQL time qualify. Higher priority wins, then earlier `run_at`, then ascending UUID. The claim CTE locks a candidate with `FOR UPDATE SKIP LOCKED`. Competing claimers skip that row while the winner changes it to running in the same statement. Each claim receives a fresh lease UUID, so two claims by the same worker have different ownership tokens. Claiming consumes a retry opportunity and starts a lifetime execution, incrementing both attempt counters atomically.
 
@@ -71,9 +77,13 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts the polling thread and waits for it and both scheduler threads to exit. Graceful worker draining follows in T10.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown stops claims, interrupts the execution pool, joins its platform threads and terminates both schedulers. T10 will add the full graceful-drain protocol and maximum-runtime interruption.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
+
+Run `./mvnw -Dtest=ConcurrentWorkerIT test` for the four-worker PostgreSQL tests, including lease renewal, connection availability, mixed outcomes and queue rotation. To repeat the bulk test alone, run `./mvnw '-Dtest=ConcurrentWorkerIT#processesFiveThousandJobs' test`. Four handlers must enter concurrently before release. In each verified failure-free run the recorder observed 5,000 invocations for 5,000 distinct jobs. Every job succeeded with one claim and one succeeded history. Forge still provides at-least-once delivery.
+
+The focused unit tests run with `./mvnw -Dtest=WorkerRuntimeTest,IdleBackoffTest,HandlerRegistryTest test`.
 
 ## Fenced outcomes and attempt history (T5)
 
@@ -145,7 +155,7 @@ Run the focused PostgreSQL, scheduler, handler and regression checks with:
 
 ## Expired leases and crash recovery (T7)
 
-Every enabled worker runs one `LeaseSweeper` on a dedicated platform thread, independently of heartbeats. It sweeps **all queues in the database**, including queues this worker does not consume. The first pass starts after `forge.sweeper.interval` (default 5s). Each subsequent pass starts one interval after the previous pass finishes. Each pass processes at most `forge.sweeper.batch` jobs (default 100). For example, pass `--forge.sweeper.interval=1s --forge.sweeper.batch=20` to the JAR. Both settings must be positive. An API-only process with `forge.worker.enabled=false` starts neither scheduler.
+Every enabled runtime runs one `LeaseSweeper` on a dedicated platform thread, independently of heartbeats. It sweeps **all queues in the database**, including queues this worker does not consume. The first pass starts after `forge.sweeper.interval` (default 5s). Each subsequent pass starts one interval after the previous pass finishes. Each pass processes at most `forge.sweeper.batch` jobs (default 100). For example, pass `--forge.sweeper.interval=1s --forge.sweeper.batch=20` to the JAR. Both settings must be positive. An API-only process with `forge.worker.enabled=false` starts neither scheduler.
 
 Each pass opens a READ COMMITTED transaction. PostgreSQL selects expired running rows in deadline order using the existing expiry index predicate and `FOR UPDATE SKIP LOCKED`. The locks stay held to commit. Independent sweepers can divide the work, and a busy row can be picked up on a later pass. The interval, backlog and competing row locks affect recovery latency.
 
@@ -252,7 +262,7 @@ The current-cycle claim count is `attempts`. The lifetime count is `total_attemp
 | POSTGRES_PORT | 5432 | Compose loopback port and application database port |
 | POSTGRES_USER | forge | Development database role |
 | POSTGRES_PASSWORD | forge_dev | Local development password |
-| FORGE_WORKER_CONCURRENCY | 4 | Hikari maximum pool size defaults to concurrency plus four (8) |
+| FORGE_WORKER_CONCURRENCY | 4 | Execution threads per runtime. Hikari maximum pool size defaults to concurrency plus four (8) |
 | FORGE_LEASE_DURATION | 30s | Lease duration used to derive the heartbeat interval |
 | FORGE_LEASE_HEARTBEATINTERVAL | duration / 3 | Explicit heartbeat interval |
 

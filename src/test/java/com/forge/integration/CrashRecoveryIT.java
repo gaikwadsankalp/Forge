@@ -12,7 +12,7 @@ import com.forge.domain.JobAttempt;
 import com.forge.domain.JobStatus;
 import com.forge.reliability.LeaseSweeper;
 import com.forge.store.JobRepository;
-import com.forge.worker.ClaimLoop;
+import com.forge.worker.WorkerRuntime;
 import com.forge.worker.JobContext;
 import com.forge.worker.JobHandler;
 import org.junit.jupiter.api.Test;
@@ -30,14 +30,14 @@ import static org.awaitility.Awaitility.await;
 
 @Import(CrashRecoveryIT.Handlers.class)
 @TestPropertySource(properties = {"spring.flyway.schemas=t7_crash", "spring.datasource.hikari.schema=t7_crash",
-        "forge.api.enabled=false", "forge.worker.enabled=true", "forge.worker.queues=t7-crash",
+        "forge.api.enabled=false", "forge.worker.enabled=true", "forge.worker.concurrency=1", "forge.worker.queues=t7-crash",
         "forge.worker.poll-min=15ms", "forge.sweeper.interval=80ms", "forge.sweeper.batch=1"})
 @DirtiesContext
 class CrashRecoveryIT extends AbstractPostgresIT {
     @Autowired JobRepository jobs;
     @Autowired JdbcClient jdbc;
     @Autowired LeaseSweeper sweeper;
-    @Autowired ClaimLoop loop;
+    @Autowired WorkerRuntime runtime;
     @Autowired BlockingHandler replacement;
 
     @TestConfiguration(proxyBeanMethods = false)
@@ -67,7 +67,7 @@ class CrashRecoveryIT extends AbstractPostgresIT {
     @Test
     void scheduledSweepRecoversAbandonedExecutionAndFencesLateResult() throws Exception {
         // Start B's claim loop only after independently observing the committed ready state.
-        loop.stop();
+        runtime.stop();
         var job = jobs.insert(new EnqueueCommand("t7-crash", "crash-probe", "{}", 0, null, 2, null));
         var abandoned = new BlockingHandler();
         try (var pool = Executors.newSingleThreadExecutor()) {
@@ -98,7 +98,7 @@ class CrashRecoveryIT extends AbstractPostgresIT {
                 assertThat(firstHistory).singleElement().satisfies(row -> assertThat(row).isEqualTo(new JobAttempt(
                         row.id(), job.id(), 1, "worker-a", original.startedAt(), ready.updatedAt(), "lease_expired", "lease expired")));
 
-                loop.start();
+                runtime.start();
                 var b = replacement.entered.get(4, TimeUnit.SECONDS);
                 var claimed = read(job);
                 assertThat(b.jobId()).isEqualTo(job.id());
@@ -130,7 +130,7 @@ class CrashRecoveryIT extends AbstractPostgresIT {
             } finally {
                 abandoned.release.countDown();
                 replacement.release.countDown();
-                loop.stop();
+                runtime.stop();
                 sweeper.stop();
             }
         }

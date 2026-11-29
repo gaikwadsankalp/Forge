@@ -10,7 +10,7 @@ import java.util.random.RandomGenerator;
 
 import com.forge.domain.Job;
 import com.forge.store.JobRepository;
-import com.forge.worker.ClaimLoop;
+import com.forge.worker.WorkerRuntime;
 import com.forge.worker.JobContext;
 import com.forge.worker.handlers.FlakyHandler;
 import org.junit.jupiter.api.Test;
@@ -32,7 +32,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.queues=t8-worker", "forge.worker.poll-min=10ms",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.concurrency=1", "forge.worker.queues=t8-worker", "forge.worker.poll-min=10ms",
         "forge.sweeper.interval=1h", "forge.retry.base=268435456ns", "forge.retry.cap=1073741824ns"})
 @Import(RetryWorkerIT.Jitter.class)
 @DirtiesContext
@@ -52,7 +52,7 @@ class RetryWorkerIT extends AbstractJobHttpIT {
         }
     }
 
-    @Autowired ClaimLoop loop;
+    @Autowired WorkerRuntime runtime;
     @Autowired JobRepository jobs;
     @MockitoSpyBean FlakyHandler flaky;
 
@@ -115,7 +115,7 @@ class RetryWorkerIT extends AbstractJobHttpIT {
         assertThat(first.size()).isEqualTo(2);
         assertThat(dead.get("job").get("attempts").asInt()).isEqualTo(2);
         assertThat(dead.get("job").get("totalAttempts").asLong()).isEqualTo(2);
-        loop.stop();
+        runtime.stop();
         try {
             var response = replay(id);
             assertThat(response.statusCode()).isEqualTo(200);
@@ -126,7 +126,7 @@ class RetryWorkerIT extends AbstractJobHttpIT {
             assertThat(ready.get("job").get("attempts").asInt()).isZero();
             assertThat(ready.get("job").get("totalAttempts").asLong()).isEqualTo(2);
         } finally {
-            loop.start();
+            runtime.start();
         }
         var result = state(id, "dead");
         var history = result.get("attempts");

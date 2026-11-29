@@ -3,7 +3,7 @@ package com.forge.integration;
 import java.time.Duration;
 import java.util.UUID;
 
-import com.forge.worker.ClaimLoop;
+import com.forge.worker.WorkerRuntime;
 import com.forge.worker.JobContext;
 import com.forge.worker.JobHandler;
 import org.junit.jupiter.api.Test;
@@ -24,12 +24,12 @@ import tools.jackson.databind.JsonNode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t5-http"})
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.worker.concurrency=1", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t5-http"})
 @Import(WorkerHistoryApiIT.ExpiryFixture.class)
 @DirtiesContext
 @ExtendWith(OutputCaptureExtension.class)
 class WorkerHistoryApiIT extends AbstractJobHttpIT {
-    @Autowired ClaimLoop loop;
+    @Autowired WorkerRuntime runtime;
 
     @TestConfiguration(proxyBeanMethods = false)
     static class ExpiryFixture {
@@ -105,14 +105,14 @@ class WorkerHistoryApiIT extends AbstractJobHttpIT {
 
     @Test
     void completionPersistenceErrorDoesNotTriggerHandlerFailure(CapturedOutput output) throws Exception {
-        loop.stop();
+        runtime.stop();
         String id;
         try {
             id = submit("echo", "{}");
             jdbc.sql("INSERT INTO job_attempts(job_id,attempt_no,outcome) VALUES (:id,1,'succeeded')")
                     .param("id", UUID.fromString(id)).update();
         } finally {
-            loop.start();
+            runtime.start();
         }
         awaitJob(submit("echo", "{}"), "succeeded");
         var response = body(get(id));

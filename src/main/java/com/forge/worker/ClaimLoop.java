@@ -1,166 +1,71 @@
 package com.forge.worker;
 
-import java.time.Duration;
-import java.util.List;
-import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 import com.forge.config.ForgeProperties;
-import com.forge.domain.Job;
-import com.forge.reliability.BackoffCalculator;
-import com.forge.reliability.LeaseSweeper;
 import com.forge.store.JobRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.context.SmartLifecycle;
-import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@Component
-@ConditionalOnProperty(name = "forge.worker.enabled", havingValue = "true", matchIfMissing = true)
-public class ClaimLoop implements SmartLifecycle {
+public final class ClaimLoop implements Runnable {
     private static final Logger log = LoggerFactory.getLogger(ClaimLoop.class);
-    private final String workerId = "forge-" + UUID.randomUUID();
     private final JobRepository jobs;
-    private final List<JobHandler> handlers;
     private final ForgeProperties config;
-    private final HeartbeatManager heartbeats;
-    private final LeaseSweeper sweeper;
-    private final BackoffCalculator backoff;
-    private final TransactionTemplate claimTransaction;
-    private volatile boolean running;
-    private Thread thread;
+    private final TransactionTemplate transaction;
+    private final JobExecutor executor;
+    private final IdleBackoff idle;
+    private final BooleanSupplier running;
+    private int nextQueue;
 
-    public ClaimLoop(JobRepository jobs, List<JobHandler> handlers, ForgeProperties config,
-                     PlatformTransactionManager transactions, HeartbeatManager heartbeats, LeaseSweeper sweeper,
-                     BackoffCalculator backoff) {
+    ClaimLoop(JobRepository jobs, ForgeProperties config, TransactionTemplate transaction, JobExecutor executor,
+              IdleBackoff idle, BooleanSupplier running, int startIndex) {
         this.jobs = jobs;
-        this.heartbeats = heartbeats;
-        this.sweeper = sweeper;
-        this.backoff = backoff;
-        this.handlers = List.copyOf(handlers);
         this.config = config;
-        this.claimTransaction = new TransactionTemplate(transactions);
-        this.claimTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.transaction = transaction;
+        this.executor = executor;
+        this.idle = idle;
+        this.running = running;
+        this.nextQueue = startIndex;
     }
 
     @Override
-    public synchronized void start() {
-        if (running) {
-            return;
-        }
-        heartbeats.start();
-        sweeper.start();
-        running = true;
-        thread = Thread.ofPlatform().name(workerId).start(this::poll);
-    }
-
-    @Override
-    public synchronized void stop() {
-        running = false;
-        if (thread == null) {
-            return;
-        }
-        thread.interrupt();
-        boolean interrupted = false;
-        while (thread.isAlive()) {
+    public void run() {
+        String workerId = Thread.currentThread().getName();
+        while (running.getAsBoolean()) {
             try {
-                thread.join();
-            } catch (InterruptedException ex) {
-                interrupted = true;
-            }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    @Override
-    public boolean isRunning() {
-        return running;
-    }
-
-    private void poll() {
-        try {
-            while (running) {
-                boolean worked = false;
+                boolean claimed = false;
                 try {
-                    for (String queue : config.worker().queues()) {
-                        if (!running || Thread.currentThread().isInterrupted()) {
-                            return;
-                        }
-                        var claimed = claimTransaction.execute(status ->
-                                jobs.claimNext(queue, workerId, config.lease().duration()));
-                        if (claimed.isPresent()) {
-                            execute(claimed.get());
-                            worked = true;
-                        }
-                    }
+                    claimed = pollPass(workerId);
                 } catch (RuntimeException ex) {
                     log.warn("Worker {} repository operation failed ({})", workerId, ex.getClass().getSimpleName());
-                    worked = false;
                 }
-                if (!worked && running) {
-                    Thread.sleep(config.worker().pollMin());
+                if (!claimed && running.getAsBoolean()) {
+                    Thread.sleep(idle.nextDelay());
                 }
+            } catch (InterruptedException ex) {
+                if (!running.getAsBoolean()) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                // A handler can signal interruption independently of runtime shutdown.
+                Thread.interrupted();
             }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-        } finally {
-            sweeper.stop();
-            heartbeats.stop();
-            running = false;
         }
     }
 
-    private void execute(Job job) throws InterruptedException {
-        var execution = new RunningJob(job, Thread.currentThread());
-        heartbeats.register(execution);
-        try {
-            handle(job, execution);
-        } finally {
-            heartbeats.deregister(execution);
-        }
-    }
-
-    private void handle(Job job, RunningJob execution) throws InterruptedException {
-        var context = new JobContext(job.id(), job.kind(), job.payloadJson(), job.attempts(),
-                job.leaseId(), execution::leaseLost);
-        try {
-            var handler = handlers.stream().filter(h -> h.kind().equals(job.kind())).findFirst()
-                    .orElseThrow(() -> new PermanentJobException("Unknown handler kind"));
-            handler.handle(context);
-        } catch (InterruptedException ex) {
-            try {
-                recordFailure(job, execution, "Handler interrupted", false);
-            } finally {
-                Thread.currentThread().interrupt();
+    private boolean pollPass(String workerId) throws InterruptedException {
+        var queues = config.worker().queues();
+        for (int i = 0; i < queues.size() && running.getAsBoolean(); i++) {
+            String queue = queues.get(nextQueue);
+            nextQueue = (nextQueue + 1) % queues.size();
+            var job = transaction.execute(tx -> jobs.claimNext(queue, workerId, config.lease().duration()));
+            if (job.isPresent()) {
+                idle.reset();
+                executor.execute(job.get());
+                return true;
             }
-            throw ex;
-        } catch (Exception ex) {
-            String error = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-            recordFailure(job, execution, error, ex instanceof PermanentJobException);
-            return;
         }
-        if (execution.beginOutcome() && !jobs.complete(job.id(), job.leaseId())) {
-            logLeaseLoss(job, "complete");
-        }
-    }
-
-    private void recordFailure(Job job, RunningJob execution, String error, boolean permanent) {
-        if (!execution.beginOutcome()) {
-            return;
-        }
-        log.warn("Handler failed for job {} on attempt {}", job.id(), job.attempts());
-        Duration delay = !permanent && job.attempts() < job.maxAttempts() ? backoff.delay(job.attempts()) : Duration.ZERO;
-        if (!jobs.fail(job.id(), job.leaseId(), error, delay, permanent)) {
-            logLeaseLoss(job, "fail");
-        }
-    }
-
-    private void logLeaseLoss(Job job, String operation) {
-        log.warn("Lease lost: operation={} job={} worker={} lease={}", operation, job.id(), workerId, job.leaseId());
+        return false;
     }
 }
