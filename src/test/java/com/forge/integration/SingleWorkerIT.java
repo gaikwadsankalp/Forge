@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 @Import(SingleWorkerIT.Handlers.class)
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.worker.queues=t4-bulk,t4-probe",
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t4-bulk,t4-probe",
         "forge.worker.poll-min=20ms", "logging.level.com.forge.worker.handlers.EchoHandler=WARN"})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class SingleWorkerIT extends AbstractPostgresIT {

@@ -1,10 +1,12 @@
 package com.forge.worker;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 
 import com.forge.config.ForgeProperties;
 import com.forge.domain.Job;
+import com.forge.reliability.BackoffCalculator;
 import com.forge.reliability.LeaseSweeper;
 import com.forge.store.JobRepository;
 import org.slf4j.Logger;
@@ -26,15 +28,18 @@ public class ClaimLoop implements SmartLifecycle {
     private final ForgeProperties config;
     private final HeartbeatManager heartbeats;
     private final LeaseSweeper sweeper;
+    private final BackoffCalculator backoff;
     private final TransactionTemplate claimTransaction;
     private volatile boolean running;
     private Thread thread;
 
     public ClaimLoop(JobRepository jobs, List<JobHandler> handlers, ForgeProperties config,
-                     PlatformTransactionManager transactions, HeartbeatManager heartbeats, LeaseSweeper sweeper) {
+                     PlatformTransactionManager transactions, HeartbeatManager heartbeats, LeaseSweeper sweeper,
+                     BackoffCalculator backoff) {
         this.jobs = jobs;
         this.heartbeats = heartbeats;
         this.sweeper = sweeper;
+        this.backoff = backoff;
         this.handlers = List.copyOf(handlers);
         this.config = config;
         this.claimTransaction = new TransactionTemplate(transactions);
@@ -125,17 +130,18 @@ public class ClaimLoop implements SmartLifecycle {
                 job.leaseId(), execution::leaseLost);
         try {
             var handler = handlers.stream().filter(h -> h.kind().equals(job.kind())).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("Unknown handler kind"));
+                    .orElseThrow(() -> new PermanentJobException("Unknown handler kind"));
             handler.handle(context);
         } catch (InterruptedException ex) {
             try {
-                recordFailure(job, execution, "Handler interrupted");
+                recordFailure(job, execution, "Handler interrupted", false);
             } finally {
                 Thread.currentThread().interrupt();
             }
             throw ex;
         } catch (Exception ex) {
-            recordFailure(job, execution, ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            String error = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            recordFailure(job, execution, error, ex instanceof PermanentJobException);
             return;
         }
         if (execution.beginOutcome() && !jobs.complete(job.id(), job.leaseId())) {
@@ -143,12 +149,13 @@ public class ClaimLoop implements SmartLifecycle {
         }
     }
 
-    private void recordFailure(Job job, RunningJob execution, String error) {
+    private void recordFailure(Job job, RunningJob execution, String error, boolean permanent) {
         if (!execution.beginOutcome()) {
             return;
         }
         log.warn("Handler failed for job {} on attempt {}", job.id(), job.attempts());
-        if (!jobs.fail(job.id(), job.leaseId(), error)) {
+        Duration delay = !permanent && job.attempts() < job.maxAttempts() ? backoff.delay(job.attempts()) : Duration.ZERO;
+        if (!jobs.fail(job.id(), job.leaseId(), error, delay, permanent)) {
             logLeaseLoss(job, "fail");
         }
     }

@@ -50,7 +50,7 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
     }
 
     private boolean finish(UUID id, UUID lease, boolean complete) {
-        return complete ? jobs.complete(id, lease) : jobs.fail(id, lease, "handler error");
+        return complete ? jobs.complete(id, lease) : jobs.fail(id, lease, "handler error", Duration.ZERO, false);
     }
 
     private void checkOutcome(Job claim, JobStatus expected, String outcome, String error) {
@@ -98,7 +98,7 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
         rejectBoth(initial.id(), UUID.randomUUID());
         var first = claim(Duration.ofMinutes(2));
         rejectBoth(first.id(), UUID.randomUUID());
-        assertThat(jobs.fail(first.id(), first.leaseId(), "retry")).isTrue();
+        assertThat(jobs.fail(first.id(), first.leaseId(), "retry", Duration.ZERO, false)).isTrue();
         checkOutcome(first, JobStatus.READY, "failed_retry", "retry");
         var firstHistory = jobs.findAttempts(first.id());
         assertThat(firstHistory).hasSize(1);
@@ -115,7 +115,7 @@ class OutcomeHistoryIT extends AbstractPostgresIT {
         rejectBoth(second.id(), second.leaseId());
 
         var last = running(1);
-        assertThat(jobs.fail(last.id(), last.leaseId(), "exhausted")).isTrue();
+        assertThat(jobs.fail(last.id(), last.leaseId(), "exhausted", Duration.ZERO, false)).isTrue();
         checkOutcome(last, JobStatus.DEAD, "failed_dead", "exhausted");
         assertThat(jobs.findAttempts(last.id())).hasSize(1);
         rejectBoth(last.id(), last.leaseId());

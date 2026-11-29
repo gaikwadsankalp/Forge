@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -88,11 +89,17 @@ public class JdbcJobRepository implements JobRepository {
                 last_error = NULL, lease_id = NULL, locked_by = NULL, locked_until = NULL
             """ + RECORD_LIVE_OUTCOME;
     private static final String FAIL = OUTCOME + """
-            UPDATE jobs AS j SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
-                run_at = CASE WHEN attempts < max_attempts THEN d.t ELSE run_at END,
-                finished_at = CASE WHEN attempts >= max_attempts THEN d.t END, updated_at = d.t,
+            UPDATE jobs AS j SET status = CASE WHEN :permanent OR attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
+                run_at = CASE WHEN NOT :permanent AND attempts < max_attempts
+                              THEN d.t + CAST(:delay AS interval) ELSE run_at END,
+                finished_at = CASE WHEN :permanent OR attempts >= max_attempts THEN d.t END, updated_at = d.t,
                 last_error = :error, lease_id = NULL, locked_by = NULL, locked_until = NULL
             """ + RECORD_LIVE_OUTCOME;
+    private static final String REPLAY = """
+            UPDATE jobs SET status = 'ready', attempts = 0, run_at = now(), started_at = NULL,
+                finished_at = NULL, last_error = NULL, updated_at = now()
+            WHERE id = :id AND status = 'dead'
+            """ + RETURNING;
 
     private static final String SELECT_EXPIRED = """
             SELECT id, lease_id, locked_by FROM jobs
@@ -209,9 +216,19 @@ public class JdbcJobRepository implements JobRepository {
     }
 
     @Override
-    public boolean fail(UUID jobId, UUID leaseId, String error) {
+    public boolean fail(UUID jobId, UUID leaseId, String error, Duration retryDelay, boolean permanent) {
+        if (retryDelay.isNegative()) {
+            throw new IllegalArgumentException("retry delay must be nonnegative");
+        }
         return transactions.execute(tx ->
-                jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error).update() == 1);
+                jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error)
+                        .param("permanent", permanent).param("delay", retryDelay.truncatedTo(ChronoUnit.MICROS).toString())
+                        .update() == 1);
+    }
+
+    @Override
+    public Optional<Job> replayDead(UUID jobId) {
+        return jdbc.sql(REPLAY).param("id", jobId).query(JdbcJobRepository::mapJob).optional();
     }
 
     private static Job mapJob(ResultSet row, int index) throws SQLException {

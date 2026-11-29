@@ -110,7 +110,7 @@ class CrashRecoveryIT extends AbstractPostgresIT {
                 abandoned.release.countDown();
                 assertThat(late.get(4, TimeUnit.SECONDS)).isFalse();
                 assertThat(jobs.heartbeat(job.id(), a.leaseId(), Duration.ofSeconds(30))).isFalse();
-                assertThat(jobs.fail(job.id(), a.leaseId(), "late")).isFalse();
+                assertThat(jobs.fail(job.id(), a.leaseId(), "late", Duration.ZERO, false)).isFalse();
                 assertThat(read(job)).isEqualTo(done);
                 assertThat(done.leaseId()).isNull();
                 assertThat(done.lockedBy()).isNull();

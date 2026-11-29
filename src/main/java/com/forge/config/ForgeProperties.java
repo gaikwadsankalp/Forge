@@ -62,9 +62,9 @@ public record ForgeProperties(
     }
 
     public record Retry(Duration base, Duration cap, @Positive int defaultMaxAttempts) {
-        @AssertTrue(message = "retry durations must be positive and base must not exceed cap")
+        @AssertTrue(message = "retry durations must be positive")
         public boolean isTimingValid() {
-            return positive(base) && positive(cap) && base.compareTo(cap) <= 0;
+            return positive(base) && positive(cap);
         }
     }
 

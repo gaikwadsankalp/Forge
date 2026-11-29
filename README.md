@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay.
 
 ## Run locally
 
@@ -47,9 +47,9 @@ Invoke-RestMethod -Uri "$uri/$($first.job.id)"
 | maxAttempts | JSON integer of at least 1. Defaults to `forge.retry.default-max-attempts` (5 in the bundled configuration). |
 | idempotencyKey | Nonblank string when used. Defaults to null. |
 
-Omitting an optional field or supplying JSON null selects its default. `GET /v1/jobs/{id}` returns **200** with `{"job":{…},"attempts":[…]}`. Both endpoints use the same job representation: UUID, queue, kind, payload, lowercase status, priority, runAt, attempts, totalAttempts, maxAttempts, leaseId, lockedBy, lockedUntil, startedAt, idempotencyKey, lastError, createdAt, updatedAt and finishedAt. Times are ISO-8601 instants. The job’s `attempts` is a count; the outer `attempts` array contains history ordered by ascending lifetime attemptNo. History entries include id, jobId, attemptNo, workerId, startedAt, finishedAt, outcome and error. A new job starts ready with zero counters and empty history.
+Omitting an optional field or supplying JSON null selects its default. `GET /v1/jobs/{id}` returns **200** with `{"job":{…},"attempts":[…]}`. The job routes use the same job representation: UUID, queue, kind, payload, lowercase status, priority, runAt, attempts, totalAttempts, maxAttempts, leaseId, lockedBy, lockedUntil, startedAt, idempotencyKey, lastError, createdAt, updatedAt and finishedAt. Times are ISO-8601 instants. The job’s `attempts` is a count; the outer `attempts` array contains history ordered by ascending lifetime attemptNo. History entries include id, jobId, attemptNo, workerId, startedAt, finishedAt, outcome and error. A new job starts ready with zero counters and empty history.
 
-Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404**. These errors use `application/problem+json` with status, title, detail and instance. Set `forge.api.enabled=false` to disable both job routes.
+Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404**. These errors use `application/problem+json` with status, title, detail and instance. Set `forge.api.enabled=false` to disable all job routes.
 
 The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
 
@@ -59,7 +59,7 @@ The worker starts by default. One platform thread visits `forge.worker.queues` (
 
 Within a queue, only ready jobs due by PostgreSQL time qualify. Higher priority wins, then earlier `run_at`, then ascending UUID. The claim CTE locks a candidate with `FOR UPDATE SKIP LOCKED`. Competing claimers skip that row while the winner changes it to running in the same statement. Each claim receives a fresh lease UUID, so two claims by the same worker have different ownership tokens. Claiming consumes a retry opportunity and starts a lifetime execution, incrementing both attempt counters atomically.
 
-The READ COMMITTED claim transaction commits before the handler starts. Other connections can see the running job and take its row lock during execution, and the handler occupies no pool connection. Completion and failure lock the matching running row and then sample PostgreSQL time. Only the current token with a strictly future deadline can commit an outcome. Success clears the lease and records the finish time. Failure preserves the error and becomes immediately eligible again until its retry budget is exhausted, when it becomes dead.
+The READ COMMITTED claim transaction commits before the handler starts. Other connections can see the running job and take its row lock during execution, and the handler occupies no pool connection. Completion and failure lock the matching running row and then sample PostgreSQL time. Only the current token with a strictly future deadline can commit an outcome. Success clears the lease and records the finish time. A retryable failure preserves the error and schedules the next claim. A permanent or exhausted failure becomes dead.
 
 To try both handlers on an isolated queue, start the application with `--forge.worker.queues=demo` and submit these JSON bodies to `POST /v1/jobs`. Poll the returned Location until the status becomes succeeded.
 
@@ -71,7 +71,7 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts the polling thread and waits for it and both scheduler threads to exit. Retry backoff and graceful worker draining follow in T8 and T10 respectively.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown interrupts the polling thread and waits for it and both scheduler threads to exit. Graceful worker draining follows in T10.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
 
@@ -158,7 +158,7 @@ For each locked candidate, the update rechecks the running state, the observed t
 
 Both transitions clear the lease, set `last_error` to `lease expired` and preserve both counters. Each accepted update inserts one `lease_expired` history row with the original worker, start time and lifetime attempt number. Its finish time matches the job update. A history conflict rolls back the entire batch. A later scheduled pass can retry a database failure. Reclaiming a ready job generates a fresh token and increments both counters.
 
-In the simulated crash integration test, worker A stays inside a blocking handler after its last heartbeat. The test waits for expiry on the database clock. The scheduled sweeper requeues attempt 1, worker B claims and completes attempt 2, and A's late result is rejected. The same job has exactly two ordered outcomes, `lease_expired` and `succeeded`. External side effects still require idempotent handlers under at-least-once delivery. A stalled handler that keeps renewing can retain its lease until T10 adds maximum-runtime enforcement. Exponential backoff and dead-letter replay remain pending T8.
+In the simulated crash integration test, worker A stays inside a blocking handler after its last heartbeat. The test waits for expiry on the database clock. The scheduled sweeper requeues attempt 1, worker B claims and completes attempt 2, and A's late result is rejected. The same job has exactly two ordered outcomes, `lease_expired` and `succeeded`. External side effects still require idempotent handlers under at-least-once delivery. A stalled handler that keeps renewing can retain its lease until T10 adds maximum-runtime enforcement.
 
 Run the focused checks with Docker available.
 
@@ -168,6 +168,57 @@ Run the focused checks with Docker available.
 ```
 
 The concurrency suite holds locks on separate PostgreSQL connections and repeats the two-sweeper and heartbeat races five times. The T7 database tests use separate schemas in Testcontainers so global sweeps cannot consume fixtures from the earlier phases.
+
+## Handler retries, dead jobs and replay (T8)
+
+For a retryable handler error with budget remaining, Forge calculates a delay in Java from the current-cycle attempt. The upper bound is `min(cap, base × 2^(attempts − 1))`. Full jitter samples uniformly from whole nanoseconds starting at zero and strictly below that bound. An injected random generator supplies the bits. The calculator checks the saturation exponent before scaling, so even the largest positive attempt number takes bounded work.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `forge.retry.base` | 2s | First-attempt upper bound, limited by the cap |
+| `forge.retry.cap` | 5m | Maximum upper bound in every cycle |
+| `forge.retry.default-max-attempts` | 5 | Claim budget when submission omits `maxAttempts` |
+
+Both durations must be positive. A cap below the base applies from attempt one. With the defaults, the first three bounds are 2s, 4s and 8s. The bound reaches 256s on attempt eight and 300s on attempt nine.
+
+On failure PostgreSQL locks the matching running job and samples the database clock. A live retry clears the lease and sets `run_at` to that decision time plus the delay, truncated to PostgreSQL microseconds. The `failed_retry` history finishes at the decision time. Claims must wait for `run_at`. Zero delay is immediately eligible. T7 still requeues an expired lease immediately when budget remains.
+
+Ordinary handler exceptions use the remaining budget. A `PermanentJobException`, an unknown handler kind, or exhaustion sends the job directly to `dead`, the dead-letter queue. This writes one `failed_dead` history, preserves the original schedule and consumes only the claim already made. Enqueue still accepts unknown kinds.
+
+Submit either example to `POST /v1/jobs`.
+
+```json
+{"kind":"flaky","payload":{"failures":2},"maxAttempts":5}
+```
+
+`flaky` requires a JSON object with a nonnegative 32-bit integer `failures`. It fails the first configured number of attempts in **each cycle**. The example succeeds on attempt three. Invalid input is permanent.
+
+```json
+{"kind":"poison","maxAttempts":5}
+```
+
+`poison` ignores its payload and fails permanently on attempt one. Replaying it preserves its input, so the next execution fails permanently again.
+
+### Replay a dead job
+
+Send `POST /v1/jobs/{id}/replay` with an empty body. HTTP **200** returns `{"job":{…},"attempts":[…]}` with the ready job and its ordered history as of the replay transaction. HTTP **409** means the job exists in another state, **404** means the ID is missing, and **400** means the UUID is malformed. Errors use the existing ProblemDetail format. A worker can claim the replayed job as soon as the transaction commits.
+
+Replay keeps the same ID, input, idempotency key, maximum attempts, lifetime counter and history. It resets the cycle count to zero, clears execution timestamps and error, and makes the job due at database time. Two requests racing on the same dead state have one winner. A later dead transition can be replayed again.
+
+| Flaky job with two initial failures and a two-claim budget | Cycle attempts | Lifetime attempts | Ordered history |
+| --- | ---: | ---: | --- |
+| First cycle ends dead | 2 | 2 | 1 failed_retry, 2 failed_dead |
+| Replay returns ready | 0 | 2 | Same two rows |
+| Second cycle ends dead | 2 | 4 | 1 failed_retry, 2 failed_dead, 3 failed_retry, 4 failed_dead |
+
+Attempts 1 and 3 in lifetime history both use first-attempt jitter. Forge delivers at least once. Lease fencing protects PostgreSQL job state. External side effects require idempotent handlers.
+
+Run the focused checks with Docker available.
+
+```sh
+./mvnw '-Dtest=BackoffCalculatorTest,RetryRepositoryIT' test
+./mvnw '-Dtest=RetryWorkerIT,ReplayApiIT' test
+```
 
 ## Test and package
 
@@ -192,7 +243,7 @@ Java 25, Spring Boot 4.0.x, Spring Framework 7, Spring MVC, Jackson 3, JdbcClien
 
 Jobs carry a UUID, JSONB payload, scheduling and lease metadata. Running jobs require a token, worker and deadline, including while awaiting expiry recovery. Other statuses require all three fields to be null. The partial unique index scopes non-null idempotency keys by queue. Direct repository insertion enforces uniqueness. The enqueue service resolves a conflicting key and returns the persisted job.
 
-The current-cycle claim count is `attempts`. The lifetime count is `total_attempts`. The history table reserves a unique lifetime `attempt_no` per job, so future replay can reset the retry budget and preserve prior outcomes. The five approved decisions are in [the specification amendment](docs/spec-amendment.md).
+The current-cycle claim count is `attempts`. The lifetime count is `total_attempts`. The history table reserves a unique lifetime `attempt_no` per job, so replay can reset the retry budget and preserve prior outcomes. The five approved decisions are in [the specification amendment](docs/spec-amendment.md).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |

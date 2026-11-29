@@ -19,5 +19,6 @@ public interface JobRepository {
     int sweepExpired(int batchSize);
     boolean heartbeat(UUID jobId, UUID leaseId, Duration leaseDuration);
     boolean complete(UUID jobId, UUID leaseId);
-    boolean fail(UUID jobId, UUID leaseId, String error);
+    boolean fail(UUID jobId, UUID leaseId, String error, Duration retryDelay, boolean permanent);
+    Optional<Job> replayDead(UUID jobId);
 }

@@ -30,6 +30,11 @@ public abstract class AbstractJobHttpIT extends AbstractPostgresIT {
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    protected HttpResponse<String> replay(String id) throws Exception {
+        return CLIENT.send(request("/v1/jobs/" + id + "/replay").POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
     protected HttpResponse<String> get(String id) throws Exception {
         return CLIENT.send(request("/v1/jobs/" + id).GET().build(), HttpResponse.BodyHandlers.ofString());
     }

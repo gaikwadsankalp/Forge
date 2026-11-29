@@ -76,7 +76,7 @@ class HeartbeatRepositoryIT extends AbstractPostgresIT {
         rejected(ready.id(), UUID.randomUUID());
         var first = claim(ready);
         rejected(first.id(), UUID.randomUUID());
-        assertThat(jobs.fail(first.id(), first.leaseId(), "retry")).isTrue();
+        assertThat(jobs.fail(first.id(), first.leaseId(), "retry", Duration.ZERO, false)).isTrue();
         rejected(first.id(), first.leaseId());
         var second = claim(ready);
         rejected(second.id(), first.leaseId());
@@ -84,7 +84,7 @@ class HeartbeatRepositoryIT extends AbstractPostgresIT {
         rejected(second.id(), second.leaseId());
 
         var dead = claim(insert(1));
-        assertThat(jobs.fail(dead.id(), dead.leaseId(), "terminal")).isTrue();
+        assertThat(jobs.fail(dead.id(), dead.leaseId(), "terminal", Duration.ZERO, false)).isTrue();
         rejected(dead.id(), dead.leaseId());
         var expired = claim(insert(1));
         jdbc.sql("UPDATE jobs SET locked_until=clock_timestamp() WHERE id=:id").param("id", expired.id()).update();
@@ -93,7 +93,7 @@ class HeartbeatRepositoryIT extends AbstractPostgresIT {
 
     private boolean outcome(Job job, String outcome) {
         return outcome.equals("succeeded") ? jobs.complete(job.id(), job.leaseId())
-                : jobs.fail(job.id(), job.leaseId(), "failed");
+                : jobs.fail(job.id(), job.leaseId(), "failed", Duration.ZERO, false);
     }
 
     @RepeatedTest(5)

@@ -143,8 +143,8 @@ class ClaimRepositoryIT extends AbstractPostgresIT {
         var first = claim();
         var wrong = UUID.randomUUID();
         assertThat(jobs.complete(initial.id(), wrong)).isFalse();
-        assertThat(jobs.fail(initial.id(), wrong, "wrong")).isFalse();
-        assertThat(jobs.fail(initial.id(), first.leaseId(), "temporary")).isTrue();
+        assertThat(jobs.fail(initial.id(), wrong, "wrong", Duration.ZERO, false)).isFalse();
+        assertThat(jobs.fail(initial.id(), first.leaseId(), "temporary", Duration.ZERO, false)).isTrue();
         var ready = jobs.findById(initial.id()).orElseThrow();
         assertThat(ready.status()).isEqualTo(JobStatus.READY);
         assertThat(ready.lastError()).isEqualTo("temporary");
@@ -169,7 +169,7 @@ class ClaimRepositoryIT extends AbstractPostgresIT {
         var job = claim();
         jdbc.sql("UPDATE jobs SET locked_until=now() WHERE id=:id").param("id", job.id()).update();
         assertThat(jobs.complete(job.id(), job.leaseId())).isFalse();
-        assertThat(jobs.fail(job.id(), job.leaseId(), "late")).isFalse();
+        assertThat(jobs.fail(job.id(), job.leaseId(), "late", Duration.ZERO, false)).isFalse();
         assertThat(jobs.findById(job.id()).orElseThrow().status()).isEqualTo(JobStatus.RUNNING);
         assertThat(jobs.findAttempts(job.id())).isEmpty();
     }

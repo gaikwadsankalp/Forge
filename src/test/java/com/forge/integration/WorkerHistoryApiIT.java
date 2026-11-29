@@ -24,7 +24,7 @@ import tools.jackson.databind.JsonNode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.worker.queues=t5-http"})
+@TestPropertySource(properties = {"forge.worker.enabled=true", "forge.sweeper.interval=1h", "forge.retry.cap=1ns", "forge.worker.queues=t5-http"})
 @Import(WorkerHistoryApiIT.ExpiryFixture.class)
 @DirtiesContext
 @ExtendWith(OutputCaptureExtension.class)

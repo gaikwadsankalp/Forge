@@ -1,6 +1,10 @@
 package com.forge;
 
+import java.util.Random;
+import java.util.random.RandomGenerator;
+
 import com.forge.config.ForgeProperties;
+import com.forge.reliability.BackoffCalculator;
 import com.zaxxer.hikari.HikariDataSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -14,6 +18,16 @@ import org.springframework.context.annotation.Bean;
 public class ForgeApplication {
     public static void main(String[] args) {
         SpringApplication.run(ForgeApplication.class, args);
+    }
+
+    @Bean
+    RandomGenerator retryRandom() {
+        return new Random();
+    }
+
+    @Bean
+    BackoffCalculator backoffCalculator(ForgeProperties config, RandomGenerator random) {
+        return new BackoffCalculator(config.retry().base(), config.retry().cap(), random);
     }
 
     @Bean

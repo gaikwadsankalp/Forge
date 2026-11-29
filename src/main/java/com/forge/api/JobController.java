@@ -47,6 +47,20 @@ public class JobController {
 
     @GetMapping("/{id}")
     public Details get(@PathVariable String id) {
+        var result = admin.find(jobId(id)).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Job not found."));
+        return details(result);
+    }
+
+    @PostMapping("/{id}/replay")
+    public Details replay(@PathVariable String id) {
+        return details(admin.replay(jobId(id)));
+    }
+
+    private Details details(JobAdminService.Details result) {
+        return new Details(JobResponse.from(result.job(), json), result.attempts());
+    }
+
+    private static UUID jobId(String id) {
         UUID uuid;
         try {
             uuid = UUID.fromString(id);
@@ -56,8 +70,7 @@ public class JobController {
         if (!uuid.toString().equalsIgnoreCase(id)) {
             throw invalidId();
         }
-        var result = admin.find(uuid).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Job not found."));
-        return new Details(JobResponse.from(result.job(), json), result.attempts());
+        return uuid;
     }
 
     private static ResponseStatusException invalidId() {

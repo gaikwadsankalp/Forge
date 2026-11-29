@@ -74,7 +74,7 @@ abstract class SweepTestSupport extends AbstractPostgresIT {
         var history = jobs.findAttempts(old.id());
         assertThat(jobs.heartbeat(old.id(), old.leaseId(), LIVE)).isFalse();
         assertThat(jobs.complete(old.id(), old.leaseId())).isFalse();
-        assertThat(jobs.fail(old.id(), old.leaseId(), "late")).isFalse();
+        assertThat(jobs.fail(old.id(), old.leaseId(), "late", Duration.ZERO, false)).isFalse();
         assertThat(read(old)).isEqualTo(before);
         assertThat(jobs.findAttempts(old.id())).isEqualTo(history);
     }

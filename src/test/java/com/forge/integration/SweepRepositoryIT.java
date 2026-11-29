@@ -1,5 +1,6 @@
 package com.forge.integration;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -42,7 +43,7 @@ class SweepRepositoryIT extends SweepTestSupport {
         var succeeded = running(1, LIVE);
         var dead = running(1, LIVE);
         assertThat(jobs.complete(succeeded.id(), succeeded.leaseId())).isTrue();
-        assertThat(jobs.fail(dead.id(), dead.leaseId(), "failed")).isTrue();
+        assertThat(jobs.fail(dead.id(), dead.leaseId(), "failed", Duration.ZERO, false)).isTrue();
         var rows = List.of(insert(2), running(2, LIVE), read(succeeded), read(dead));
         var histories = rows.stream().map(row -> jobs.findAttempts(row.id())).toList();
         assertThat(jobs.sweepExpired(100)).isZero();
