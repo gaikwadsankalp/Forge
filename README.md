@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling. T10 drains workers on shutdown and enforces maximum handler runtime.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling. T10 drains workers on shutdown and enforces maximum handler runtime. T11 tests concurrent execution and recovery after heartbeat loss.
 
 ## Run locally
 
@@ -246,6 +246,24 @@ Run the focused checks with Docker available:
 ./mvnw '-Dtest=ShutdownIT,ExecutionInterruptTest,WorkerRuntimeTest' test
 ./mvnw '-Dtest=SingleWorkerIT#drainsOneThousandJobs,ConcurrentWorkerIT#processesFiveThousandJobs' test
 ```
+
+## Concurrency and recovery tests (T11)
+
+`MultiRuntimeIT` starts eight independent runtimes in one JVM against PostgreSQL. Each has one platform worker, one heartbeat scheduler and one sweeper. They share a test connection pool capped at 28. The test holds the first eight handlers open until PostgreSQL shows eight running jobs with distinct live leases and a renewal for each. It then releases the handlers and drains the 10,000-job queue.
+
+Every handler entry commits a row to a test-only execution ledger. PostgreSQL timestamps entry and exit. Grouping by job ID detects repeat calls. Comparing each entry with the latest prior exit for that job detects overlap. A control runs both simultaneous and sequential duplicates to check the distinction. The workload compares the original job IDs with the ledger and attempt history.
+
+`CrashRecoveryIT` simulates heartbeat loss while the original handler remains blocked. A scheduled sweep records expiry, a second runtime completes the job, and PostgreSQL rejects the original worker's late completion, heartbeat and failure. Recovery gives at-least-once delivery. External effects still need idempotency. Real process-kill testing and performance benchmarks belong to T14.
+
+Run with Docker available.
+
+```sh
+for run in 1 2 3 4 5; do
+  ./mvnw '-Dtest=MultiRuntimeIT,CrashRecoveryIT' test || exit 1
+done
+```
+
+All five consecutive runs passed with Temurin 25.0.5.1, Maven 3.9.11 and PostgreSQL 16.11 under Testcontainers 2.0.5. Maven elapsed times were 31.931, 25.561, 27.915, 28.065 and 29.747 seconds. Across the five isolated workloads, all 50,000 jobs succeeded on attempt one, with 50,000 ledger entries, zero duplicate or overlapping executions, and five successful simulated recoveries.
 
 ## Test and package
 

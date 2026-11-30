@@ -38,7 +38,7 @@ Testcontainers.
 
 - One task per prompt.
 
-- Commit message: "T<n>: <summary>".
+- Use Conventional Commits (`<type>: <summary>`). Keep the summary concise, natural and technically accurate.
 
 - After each task, explain key design decisions in 5 bullets.
 
