@@ -24,6 +24,10 @@ public class LeaseSweeper {
         task.start(config.interval(), this::sweep);
     }
 
+    public Thread requestStop() {
+        return task.requestStop();
+    }
+
     public void stop() {
         task.stop();
     }

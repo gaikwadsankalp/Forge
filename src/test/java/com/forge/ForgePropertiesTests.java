@@ -78,6 +78,14 @@ class ForgePropertiesTests {
                 assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"forge.worker.drain-timeout=-1ms", "forge.worker.drain-timeout=0ms",
+            "forge.lease.max-runtime=0ns", "forge.lease.max-runtime=-1ms"})
+    void rejectsInvalidShutdownDurations(String setting) {
+        runner.withPropertyValues(setting).run(context ->
+                assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class));
+    }
+
     @Test
     void rejectsReversedPollBounds() {
         runner.withPropertyValues("forge.worker.poll-min=3s").run(context ->

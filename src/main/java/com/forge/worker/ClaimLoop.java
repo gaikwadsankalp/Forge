@@ -1,7 +1,5 @@
 package com.forge.worker;
 
-import java.util.function.BooleanSupplier;
-
 import com.forge.config.ForgeProperties;
 import com.forge.store.JobRepository;
 import org.slf4j.Logger;
@@ -15,24 +13,24 @@ public final class ClaimLoop implements Runnable {
     private final TransactionTemplate transaction;
     private final JobExecutor executor;
     private final IdleBackoff idle;
-    private final BooleanSupplier running;
+    private final ClaimGate gate;
     private int nextQueue;
 
     ClaimLoop(JobRepository jobs, ForgeProperties config, TransactionTemplate transaction, JobExecutor executor,
-              IdleBackoff idle, BooleanSupplier running, int startIndex) {
+              IdleBackoff idle, ClaimGate gate, int startIndex) {
         this.jobs = jobs;
         this.config = config;
         this.transaction = transaction;
         this.executor = executor;
         this.idle = idle;
-        this.running = running;
+        this.gate = gate;
         this.nextQueue = startIndex;
     }
 
     @Override
     public void run() {
         String workerId = Thread.currentThread().getName();
-        while (running.getAsBoolean()) {
+        while (gate.tryAdmit()) {
             try {
                 boolean claimed = false;
                 try {
@@ -40,11 +38,11 @@ public final class ClaimLoop implements Runnable {
                 } catch (RuntimeException ex) {
                     log.warn("Worker {} repository operation failed ({})", workerId, ex.getClass().getSimpleName());
                 }
-                if (!claimed && running.getAsBoolean()) {
-                    Thread.sleep(idle.nextDelay());
+                if (!claimed) {
+                    gate.waitForWork(idle.nextDelay());
                 }
             } catch (InterruptedException ex) {
-                if (!running.getAsBoolean()) {
+                if (!gate.tryAdmit()) {
                     Thread.currentThread().interrupt();
                     return;
                 }
@@ -56,7 +54,7 @@ public final class ClaimLoop implements Runnable {
 
     private boolean pollPass(String workerId) throws InterruptedException {
         var queues = config.worker().queues();
-        for (int i = 0; i < queues.size() && running.getAsBoolean(); i++) {
+        for (int i = 0; i < queues.size() && gate.tryAdmit(); i++) {
             String queue = queues.get(nextQueue);
             nextQueue = (nextQueue + 1) % queues.size();
             var job = transaction.execute(tx -> jobs.claimNext(queue, workerId, config.lease().duration()));

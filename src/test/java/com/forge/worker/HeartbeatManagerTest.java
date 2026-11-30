@@ -32,7 +32,7 @@ class HeartbeatManagerTest {
         when(claim.id()).thenReturn(id);
         when(claim.leaseId()).thenReturn(UUID.randomUUID());
         when(claim.lockedBy()).thenReturn("test-worker");
-        return new RunningJob(claim, Thread.currentThread());
+        return new RunningJob(claim, Thread.ofPlatform().unstarted(() -> {}));
     }
 
     @AfterEach
@@ -127,7 +127,7 @@ class HeartbeatManagerTest {
         manager.start();
         try {
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(execution.beginOutcome()).isTrue();
+            assertThat(manager.beginOutcome(execution)).isTrue();
         } finally {
             release.countDown();
         }

@@ -5,9 +5,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -76,6 +80,33 @@ class WorkerRuntimeTest {
             runtime.stop();
             assertThat(live).noneMatch(Thread::isAlive);
         }
+    }
+
+    @Test
+    void concurrentStopsEachCompleteTheirOwnCallback() throws Exception {
+        runtime = runtime(true, 2, Duration.ofHours(1));
+        runtime.start();
+        var workers = threads();
+        var ready = new CyclicBarrier(4);
+        var callbacks = new AtomicInteger();
+        try (var callers = Executors.newFixedThreadPool(4)) {
+            var stops = IntStream.range(0, 4).mapToObj(i -> callers.submit(() -> {
+                ready.await(3, TimeUnit.SECONDS);
+                var complete = new CompletableFuture<Void>();
+                runtime.stop(() -> {
+                    callbacks.incrementAndGet();
+                    complete.complete(null);
+                });
+                complete.get(3, TimeUnit.SECONDS);
+                return true;
+            })).toList();
+            for (var stopped : stops) {
+                assertThat(stopped.get(4, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+        assertThat(callbacks.get()).isEqualTo(4);
+        assertThat(workers).noneMatch(Thread::isAlive);
+        assertThat(runtime.isRunning()).isFalse();
     }
 
     @Test

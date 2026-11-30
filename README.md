@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling.
+Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling. T10 drains workers on shutdown and enforces maximum handler runtime.
 
 ## Run locally
 
@@ -77,7 +77,7 @@ To try both handlers on an isolated queue, start the application with `--forge.w
 {"queue":"demo","kind":"sleep","payload":{"ms":25}}
 ```
 
-Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption. Context shutdown stops claims, interrupts the execution pool, joins its platform threads and terminates both schedulers. T10 will add the full graceful-drain protocol and maximum-runtime interruption.
+Echo logs the job ID and attempt. Sleep accepts a nonnegative integer millisecond duration and propagates interruption.
 
 Run `./mvnw -Dtest=ClaimRepositoryIT test` for the PostgreSQL ownership and lock tests. `./mvnw -Dtest=SingleWorkerIT test` includes the 1,000-job single-worker check. Both use isolated Testcontainers data.
 
@@ -142,8 +142,6 @@ curl -i -H 'Content-Type: application/json' http://localhost:8080/v1/jobs \
 
 Poll the returned `Location` while the job runs. The same token receives successive deadlines. After success, the lease fields are null and history contains one succeeded attempt.
 
-Maximum-runtime enforcement is pending T10. Until then, a stalled handler may keep its lease while the scheduler can renew it. Forge provides at-least-once delivery. Exactly-once execution is unavailable, and external side effects require idempotent handlers.
-
 Run the focused PostgreSQL, scheduler, handler and regression checks with:
 
 ```sh
@@ -168,7 +166,7 @@ For each locked candidate, the update rechecks the running state, the observed t
 
 Both transitions clear the lease, set `last_error` to `lease expired` and preserve both counters. Each accepted update inserts one `lease_expired` history row with the original worker, start time and lifetime attempt number. Its finish time matches the job update. A history conflict rolls back the entire batch. A later scheduled pass can retry a database failure. Reclaiming a ready job generates a fresh token and increments both counters.
 
-In the simulated crash integration test, worker A stays inside a blocking handler after its last heartbeat. The test waits for expiry on the database clock. The scheduled sweeper requeues attempt 1, worker B claims and completes attempt 2, and A's late result is rejected. The same job has exactly two ordered outcomes, `lease_expired` and `succeeded`. External side effects still require idempotent handlers under at-least-once delivery. A stalled handler that keeps renewing can retain its lease until T10 adds maximum-runtime enforcement.
+In the simulated crash integration test, worker A stays inside a blocking handler after its last heartbeat. The test waits for expiry on the database clock. The scheduled sweeper requeues attempt 1, worker B claims and completes attempt 2, and A's late result is rejected. The same job has exactly two ordered outcomes, `lease_expired` and `succeeded`. External side effects still require idempotent handlers under at-least-once delivery.
 
 Run the focused checks with Docker available.
 
@@ -228,6 +226,25 @@ Run the focused checks with Docker available.
 ```sh
 ./mvnw '-Dtest=BackoffCalculatorTest,RetryRepositoryIT' test
 ./mvnw '-Dtest=RetryWorkerIT,ReplayApiIT' test
+```
+
+## Shutdown and maximum runtime (T10)
+
+On SIGTERM, Spring starts graceful HTTP shutdown and worker draining in the same lifecycle phase. Forge closes the claim gate and wakes idle loops immediately. A claim admitted before closure can still commit. Each loop accounts for that claim until its handler and fenced outcome finish. Heartbeats and the sweeper continue during the single, monotonic drain budget (`forge.worker.drain-timeout`, default 20s). When all workers finish early, shutdown proceeds immediately.
+
+At the drain deadline Forge closes handler registration and interrupts remaining handlers. A claim that commits after this cutoff stays running for expiry recovery. Both schedulers stop accepting work. A heartbeat already in the database can still finish. Forge joins the actual worker and scheduler threads and allows five seconds for cleanup. If a thread remains alive, synchronous stop reports a failure and a daemon waits for actual termination before signaling lifecycle callbacks. Spring's worker/web phase budget covers at least the drain, cleanup and one second of scheduling allowance. A handler that outlives this budget may lose access to application resources during context shutdown.
+
+On each heartbeat pass, the manager compares elapsed execution time with `forge.lease.max-runtime` (default 5m). At or beyond the limit it stops renewing that claim and requests interruption once. Scheduler delays and slow database operations can delay detection. Both duration settings require positive values and accept subsecond intervals.
+
+Assignment, outcome entry, deregistration and interrupt delivery use the same registry lock. The manager checks the specific execution object carrying the immutable lease token before interrupting its thread. Outcome entry clears a pending execution-specific interrupt before JDBC work or thread reuse. A timeout alone does not establish lease loss. PostgreSQL still decides whether to accept an outcome. An interrupted handler that throws can record an ordinary retry or exhausted failure while its lease is live.
+
+Java interruption is cooperative. A handler can ignore it and continue external work. An unfinished lease can expire, allowing the sweeper to record `lease_expired` and another worker to claim the job. Fencing rejects stale writes to Forge. External side effects can still be duplicated under at-least-once delivery.
+
+Run the focused checks with Docker available:
+
+```sh
+./mvnw '-Dtest=ShutdownIT,ExecutionInterruptTest,WorkerRuntimeTest' test
+./mvnw '-Dtest=SingleWorkerIT#drainsOneThousandJobs,ConcurrentWorkerIT#processesFiveThousandJobs' test
 ```
 
 ## Test and package

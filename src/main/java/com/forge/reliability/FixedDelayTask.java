@@ -27,11 +27,18 @@ public final class FixedDelayTask {
         executor.scheduleWithFixedDelay(task, nanos, nanos, TimeUnit.NANOSECONDS);
     }
 
+    public synchronized Thread requestStop() {
+        if (executor != null) {
+            executor.shutdownNow();
+        }
+        return thread;
+    }
+
     public synchronized void stop() {
         if (executor == null) {
             return;
         }
-        executor.shutdownNow();
+        requestStop();
         executor.close();
         // Executor termination can be signalled before its thread has returned from run().
         boolean interrupted = false;

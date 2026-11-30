@@ -24,7 +24,10 @@ final class JobExecutor {
 
     void execute(Job job) throws InterruptedException {
         var execution = new RunningJob(job, Thread.currentThread());
-        heartbeats.register(execution);
+        if (!heartbeats.register(execution)) {
+            // The claim committed after forced shutdown. Leave its lease for the sweeper.
+            return;
+        }
         try {
             handle(job, execution);
         } finally {
@@ -49,13 +52,13 @@ final class JobExecutor {
             recordFailure(job, execution, error, ex instanceof PermanentJobException);
             return;
         }
-        if (execution.beginOutcome() && !jobs.complete(job.id(), job.leaseId())) {
+        if (heartbeats.beginOutcome(execution) && !jobs.complete(job.id(), job.leaseId())) {
             logLeaseLoss(job, "complete");
         }
     }
 
     private void recordFailure(Job job, RunningJob execution, String error, boolean permanent) {
-        if (!execution.beginOutcome()) {
+        if (!heartbeats.beginOutcome(execution)) {
             return;
         }
         log.warn("Handler failed for job {} on attempt {}", job.id(), job.attempts());
