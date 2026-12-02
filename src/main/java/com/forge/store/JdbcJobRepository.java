@@ -16,6 +16,8 @@ import com.forge.domain.EnqueueCommand;
 import com.forge.domain.Job;
 import com.forge.domain.JobAttempt;
 import com.forge.domain.JobStatus;
+import com.forge.domain.QueueStats;
+import com.forge.metrics.JobMetrics;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
@@ -126,14 +128,31 @@ public class JdbcJobRepository implements JobRepository {
     private record ExpiredLease(UUID id, UUID token, String worker) {}
 
     private final JdbcClient jdbc;
+    private final JobMetrics metrics;
     private final TransactionTemplate transactions;
     private final TransactionTemplate sweepTransaction;
 
-    public JdbcJobRepository(JdbcClient jdbc, TransactionTemplate transactions) {
+    public JdbcJobRepository(JdbcClient jdbc, TransactionTemplate transactions, JobMetrics metrics) {
         this.jdbc = jdbc;
+        this.metrics = metrics;
         this.transactions = transactions;
         this.sweepTransaction = new TransactionTemplate(transactions.getTransactionManager(), transactions);
         this.sweepTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    }
+
+    @Override
+    public QueueStats stats(String queue) {
+        return jdbc.sql("""
+                SELECT count(*) FILTER (WHERE status = 'ready') AS ready,
+                       count(*) FILTER (WHERE status = 'running') AS running,
+                       count(*) FILTER (WHERE status = 'succeeded') AS succeeded,
+                       count(*) FILTER (WHERE status = 'dead') AS dead,
+                       floor(extract(epoch FROM now() - min(run_at)
+                           FILTER (WHERE status = 'ready' AND run_at <= now())))::bigint AS age
+                FROM jobs WHERE queue = :queue
+                """).param("queue", queue).query((row, index) -> new QueueStats(row.getLong("ready"),
+                row.getLong("running"), row.getLong("succeeded"), row.getLong("dead"),
+                row.getObject("age", Long.class))).single();
     }
 
     @Override
@@ -205,8 +224,10 @@ public class JdbcJobRepository implements JobRepository {
 
     @Override
     public Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration) {
-        return jdbc.sql(CLAIM).param("queue", queue).param("worker", workerId)
-                .param("duration", leaseDuration.toString()).query(JdbcJobRepository::mapJob).optional();
+        var claimed = metrics.timeClaim(() -> jdbc.sql(CLAIM).param("queue", queue).param("worker", workerId)
+                .param("duration", leaseDuration.toString()).query(JdbcJobRepository::mapJob).optional());
+        claimed.ifPresent(job -> metrics.claimed(job.id(), workerId));
+        return claimed;
     }
 
     @Override
@@ -217,8 +238,10 @@ public class JdbcJobRepository implements JobRepository {
                             row.getString("locked_by"))).list();
             int recovered = 0;
             for (var lease : candidates) {
-                recovered += jdbc.sql(RECOVER).param("id", lease.id()).param("observedLease", lease.token())
+                int changed = jdbc.sql(RECOVER).param("id", lease.id()).param("observedLease", lease.token())
                         .param("worker", lease.worker()).update();
+                if (changed == 1) metrics.expired(lease.id(), lease.worker());
+                recovered += changed;
             }
             return recovered;
         });
@@ -227,14 +250,16 @@ public class JdbcJobRepository implements JobRepository {
     @Override
     public boolean heartbeat(UUID jobId, UUID leaseId, Duration leaseDuration) {
         double seconds = leaseDuration.getSeconds() + leaseDuration.getNano() / 1_000_000_000d;
-        return jdbc.sql(HEARTBEAT).param("id", jobId).param("lease", leaseId)
+        boolean live = jdbc.sql(HEARTBEAT).param("id", jobId).param("lease", leaseId)
                 .param("leaseSeconds", seconds).query(UUID.class).optional().isPresent();
+        if (!live) metrics.lost(jobId, leaseId, "heartbeat");
+        return live;
     }
 
     @Override
     public boolean complete(UUID jobId, UUID leaseId) {
-        return transactions.execute(tx ->
-                jdbc.sql(COMPLETE).param("id", jobId).param("lease", leaseId).update() == 1);
+        return transactions.execute(tx -> recordOutcome(jdbc.sql(COMPLETE + OUTCOME_RECEIPT)
+                .param("id", jobId).param("lease", leaseId), jobId, leaseId, "complete"));
     }
 
     @Override
@@ -242,10 +267,23 @@ public class JdbcJobRepository implements JobRepository {
         if (retryDelay.isNegative()) {
             throw new IllegalArgumentException("retry delay must be nonnegative");
         }
-        return transactions.execute(tx ->
-                jdbc.sql(FAIL).param("id", jobId).param("lease", leaseId).param("error", error)
-                        .param("permanent", permanent).param("delay", retryDelay.truncatedTo(ChronoUnit.MICROS).toString())
-                        .update() == 1);
+        return transactions.execute(tx -> recordOutcome(
+                jdbc.sql(FAIL + OUTCOME_RECEIPT).param("id", jobId).param("lease", leaseId).param("error", error)
+                        .param("permanent", permanent).param("delay", retryDelay.truncatedTo(ChronoUnit.MICROS).toString()),
+                jobId, leaseId, "fail"));
+    }
+
+    private static final String OUTCOME_RECEIPT = " RETURNING outcome, worker_id, started_at, finished_at";
+
+    private boolean recordOutcome(JdbcClient.StatementSpec statement, UUID id, UUID lease, String operation) {
+        boolean accepted = statement.query((row, index) -> {
+            Instant started = instant(row, "started_at");
+            metrics.outcome(id, row.getString("worker_id"), row.getString("outcome"),
+                    started == null ? null : Duration.between(started, instant(row, "finished_at")));
+            return true;
+        }).optional().isPresent();
+        if (!accepted) metrics.lost(id, lease, operation);
+        return accepted;
     }
 
     @Override

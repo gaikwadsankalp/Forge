@@ -9,9 +9,11 @@ import java.util.UUID;
 import com.forge.domain.EnqueueCommand;
 import com.forge.domain.Job;
 import com.forge.domain.JobAttempt;
+import com.forge.domain.QueueStats;
 
 public interface JobRepository {
     Job insert(EnqueueCommand command);
+    QueueStats stats(String queue);
     Optional<Job> insertIfAbsent(EnqueueCommand command);
     Optional<Job> findByIdempotencyKey(String queue, String key);
     List<JobAttempt> findAttempts(UUID jobId);

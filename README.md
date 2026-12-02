@@ -310,3 +310,11 @@ See `src/main/resources/application.yml` for all Forge defaults. Spring Boot acc
 - If Maven reports an unsupported release, check the JDK printed by the wrapper's `-version` command and correct `JAVA_HOME`.
 - If Docker cannot connect, start Docker Desktop and check `docker info`. Inspect `docker compose logs postgres` for startup or authentication failures.
 - If PostgreSQL cannot bind, choose a free `POSTGRES_PORT` for both processes and run `docker compose up -d --wait` again. If the application port is occupied, set `SERVER_PORT` and update the health URL.
+
+## Queue statistics and metrics
+
+`GET /v1/queues/{queue}/stats` returns counts for all four job states in one PostgreSQL snapshot. Ready includes scheduled work. `oldestReadyAgeSeconds` measures whole seconds since the oldest due ready job became eligible, or null when none is due. Unknown queues return zero counts.
+
+Each process exposes its local meters at `/actuator/metrics`. The counters `forge.jobs.claimed`, `forge.jobs.succeeded`, `forge.jobs.failed.retry`, `forge.jobs.failed.dead` and `forge.jobs.lease.expired` count committed transitions. `forge.jobs.lease.lost` counts rejected heartbeat or outcome checks. `forge.claim.latency` times each claim query, including empty polls. `forge.job.duration` records database elapsed time from claim to accepted worker outcome when the start timestamp is available. Process counters reset on restart.
+
+Enable `LOGGING_LEVEL_COM_FORGE_METRICS=DEBUG` and `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` for JSON transition events with jobId and workerId. Identifiers stay out of metric tags.
