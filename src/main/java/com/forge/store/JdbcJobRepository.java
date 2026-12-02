@@ -44,7 +44,7 @@ public class JdbcJobRepository implements JobRepository {
             FROM jobs WHERE id = :id
             """;
 
-    private static final String CLAIM = """
+    static final String CLAIM = """
             WITH next AS (
                 SELECT id FROM jobs
                 WHERE queue = :queue AND status = 'ready' AND run_at <= now()

@@ -1,6 +1,8 @@
 # Forge
 
-Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling. T10 drains workers on shutdown and enforces maximum handler runtime. T11 tests concurrent execution and recovery after heartbeat loss.
+Forge is a Java 25 background job service backed by PostgreSQL. Producers enqueue and inspect jobs over HTTP. Bounded worker pools claim jobs with renewable leases, record attempt history and recover abandoned work. Delivery is at least once. Queue statistics and process-local Micrometer metrics expose current state and activity.
+
+Read the [architecture](docs/architecture.md), [delivery semantics](docs/semantics.md) and [claim query plan](docs/explain-claim.md). The [benchmark results](docs/benchmarks.md) cover throughput, claim latency and recovery after a worker JVM is killed.
 
 ## Run with Docker Compose
 
@@ -330,3 +332,16 @@ See `src/main/resources/application.yml` for all Forge defaults. Spring Boot acc
 Meters are process-local. Web-enabled processes expose them at `/actuator/metrics`. The headless worker profile maintains its own registry and emits configured transition logs. The counters `forge.jobs.claimed`, `forge.jobs.succeeded`, `forge.jobs.failed.retry`, `forge.jobs.failed.dead` and `forge.jobs.lease.expired` count committed transitions. `forge.jobs.lease.lost` counts rejected heartbeat or outcome checks. `forge.claim.latency` times each claim query, including empty polls. `forge.job.duration` records database elapsed time from claim to accepted worker outcome when the start timestamp is available. Process counters reset on restart.
 
 Enable `LOGGING_LEVEL_COM_FORGE_METRICS=DEBUG` and `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` for JSON transition events with jobId and workerId. Identifiers stay out of metric tags.
+
+## Benchmark results
+
+Median jobs/s across three runs of 20,000 jobs on a Ryzen 7 6800HS laptop with PostgreSQL 16.11 in Docker. Every measured run recorded zero duplicate invocations.
+
+| Worker runtimes | Noop + ledger | Sleep 20 ms + ledger |
+| ---: | ---: | ---: |
+| 1 | 480.18 | 41.84 |
+| 2 | 902.97 | 83.79 |
+| 4 | 1614.34 | 130.53 |
+| 8 | 2464.54 | 264.66 |
+
+After SIGKILL of one of two headless worker JVMs, the survivor completed all 200 jobs. Four required redelivery. First recovery was observed after 33.327 seconds. See the [method, latency measurements and reproduction commands](docs/benchmarks.md).
