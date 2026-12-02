@@ -1,3 +1,6 @@
+spring:
+  main:
+    web-application-type: none
 forge:
   api:
     enabled: false

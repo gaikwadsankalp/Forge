@@ -4,4 +4,4 @@ The API and workers share one Spring Boot artifact and one PostgreSQL database. 
 
 Each worker has a bounded pool of platform threads. A claim loop visits its configured queues in rotation and backs off after an empty pass. Each claim locks one due row with `SKIP LOCKED` and atomically installs a new UUID lease. The claim commits before the handler starts, releasing its database connection. One scheduler renews active leases and another recovers expired rows. PostgreSQL serializes competing state changes.
 
-The Compose deployment runs an API JVM and two worker JVMs. The database stores queue-wide state. Each JVM exposes its own Actuator meters. See [delivery semantics](semantics.md) for recovery and replay.
+The Compose deployment runs an API JVM and two worker JVMs. The database stores queue-wide state. Each JVM records local meters. Web-enabled processes expose them through Actuator. The worker profile starts without a web server. See [delivery semantics](semantics.md) for recovery and replay.

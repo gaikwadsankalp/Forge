@@ -4,7 +4,7 @@ Forge is a PostgreSQL-backed background job processing project. T1 provides the 
 
 ## Run with Docker Compose
 
-From a fresh clone, run `docker compose up -d --build`. Compose starts PostgreSQL, the API on loopback port 8080 and two worker JVMs. They share one application image. The `api` Spring profile disables workers and the `worker` profile disables job HTTP routes. Allow the API to finish its first migration, then run:
+From a fresh clone, run `docker compose up -d --build`. Compose starts PostgreSQL, the API on loopback port 8080 and two worker JVMs. They share one application image. The `api` Spring profile disables workers and the `worker` profile runs workers without a web server. Allow the API to finish its first migration, then run:
 
 ```sh
 curl --fail http://localhost:8080/actuator/health
@@ -103,7 +103,7 @@ A running job belongs to the current lease token. Completion and failure lock th
 
 Within a `TransactionTemplate` transaction, the accepted update returns the lifetime execution number, original worker and start time, result, error and decision timestamp. The history insert consumes that row. Its `finishedAt` matches the job’s `updatedAt`, including on a retry when the job has a null `finishedAt`. A history constraint violation rolls back the whole update, preserving the running row and its original lease. The worker logs persistence failures separately from handler errors.
 
-A rejected result produces zero history rows and a warning identifying the job, worker, lease token and operation. The worker discards the stale result and continues polling. Lease-loss metrics are scheduled for T12. Fencing covers PostgreSQL job state. External side effects still require idempotent handlers under at-least-once execution.
+A rejected result produces zero history rows and a warning identifying the job, worker, lease token and operation. The worker discards the stale result and continues polling. Rejected ownership checks increment `forge.jobs.lease.lost`. Fencing covers PostgreSQL job state. External side effects still require idempotent handlers under at-least-once execution.
 
 `GET /v1/jobs/{id}` returns accepted outcomes in ascending lifetime attempt number. Retry limits use the current-cycle count. History uses `total_attempts` from the claim, which can exceed the current-cycle count. Jobs executed before T5 can legitimately have missing history. T5 records new outcomes without backfilling older executions.
 
@@ -327,6 +327,6 @@ See `src/main/resources/application.yml` for all Forge defaults. Spring Boot acc
 
 `GET /v1/queues/{queue}/stats` returns counts for all four job states in one PostgreSQL snapshot. Ready includes scheduled work. `oldestReadyAgeSeconds` measures whole seconds since the oldest due ready job became eligible, or null when none is due. Unknown queues return zero counts.
 
-Each process exposes its local meters at `/actuator/metrics`. The counters `forge.jobs.claimed`, `forge.jobs.succeeded`, `forge.jobs.failed.retry`, `forge.jobs.failed.dead` and `forge.jobs.lease.expired` count committed transitions. `forge.jobs.lease.lost` counts rejected heartbeat or outcome checks. `forge.claim.latency` times each claim query, including empty polls. `forge.job.duration` records database elapsed time from claim to accepted worker outcome when the start timestamp is available. Process counters reset on restart.
+Meters are process-local. Web-enabled processes expose them at `/actuator/metrics`. The headless worker profile maintains its own registry and emits configured transition logs. The counters `forge.jobs.claimed`, `forge.jobs.succeeded`, `forge.jobs.failed.retry`, `forge.jobs.failed.dead` and `forge.jobs.lease.expired` count committed transitions. `forge.jobs.lease.lost` counts rejected heartbeat or outcome checks. `forge.claim.latency` times each claim query, including empty polls. `forge.job.duration` records database elapsed time from claim to accepted worker outcome when the start timestamp is available. Process counters reset on restart.
 
 Enable `LOGGING_LEVEL_COM_FORGE_METRICS=DEBUG` and `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` for JSON transition events with jobId and workerId. Identifiers stay out of metric tags.
