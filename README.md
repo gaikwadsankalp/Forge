@@ -2,14 +2,26 @@
 
 Forge is a PostgreSQL-backed background job processing project. T1 provides the application entry point, validated configuration, a development database, Flyway integration, and database-aware Actuator health. T2 adds the job and attempt-history schema and a JDBC repository for inserting and finding jobs. T3 adds idempotent submission and job retrieval over HTTP. T4 adds atomic claims and a single platform-thread worker with echo and sleep handlers. T5 records each accepted worker outcome in the same PostgreSQL transaction as its job update. T6 renews live leases while handlers run and exposes confirmed lease loss to handlers. T7 recovers abandoned executions and records their expiry in attempt history. T8 adds jittered retries, permanent failures and dead-job replay. T9 runs concurrent workers with adaptive idle polling. T10 drains workers on shutdown and enforces maximum handler runtime. T11 tests concurrent execution and recovery after heartbeat loss.
 
-## Run locally
+## Run with Docker Compose
+
+From a fresh clone, run `docker compose up -d --build`. Compose starts PostgreSQL, the API on loopback port 8080 and two worker JVMs. They share one application image. The `api` Spring profile disables workers and the `worker` profile disables job HTTP routes. Allow the API to finish its first migration, then run:
+
+```sh
+curl --fail http://localhost:8080/actuator/health
+python examples/python_client.py
+docker compose ps
+```
+
+The Python 3 example submits an echo job and prints its terminal state and attempt history. Pass `--key demo` on successive calls to reuse the same job. Use `--url` if you change the host port. Stop the stack with `docker compose down`. PostgreSQL data persists in the named volume. The default credentials are for local development.
+
+## Run with a local JDK
 
 Install a Java 25 JDK and set `JAVA_HOME` to its installation directory. Put its `bin` directory on `PATH`. Start Docker Desktop in Linux containers mode (on Windows, enable its WSL 2 backend or another supported backend). Verify `java -version`, `docker info`, and `docker compose version`. The Maven Wrapper downloads Maven on first use.
 
 From the repository root in PowerShell:
 
 ```powershell
-docker compose up -d --wait
+docker compose up -d --wait postgres
 docker compose ps
 .\mvnw.cmd -version
 .\mvnw.cmd spring-boot:run

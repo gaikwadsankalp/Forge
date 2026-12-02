@@ -1,4 +1,31 @@
+x-forge: &forge
+  image: forge-local
+  pull_policy: never
+  depends_on:
+    postgres:
+      condition: service_healthy
+  stop_grace_period: 40s
+
+x-database: &database
+  POSTGRES_HOST: postgres
+  POSTGRES_USER: ${POSTGRES_USER:-forge}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-forge_dev}
+
 services:
+  api:
+    build: .
+    <<: *forge
+    environment:
+      <<: *database
+      SPRING_PROFILES_ACTIVE: api
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-8080}:8080"
+  worker:
+    <<: *forge
+    scale: 2
+    environment:
+      <<: *database
+      SPRING_PROFILES_ACTIVE: worker
   postgres:
     image: postgres:16.11-bookworm
     environment:
