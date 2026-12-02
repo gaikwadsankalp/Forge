@@ -56,7 +56,10 @@ public final class JobMetrics {
     public void outcome(UUID job, String worker, String outcome, Duration elapsed) {
         afterCommit(() -> {
             outcomes.get(outcome).increment();
-            if (elapsed != null) duration.record(elapsed);
+            // PostgreSQL wall time can move backward between claim and completion.
+            if (elapsed != null && !elapsed.isNegative()) {
+                duration.record(elapsed);
+            }
             event(outcome, job, worker);
         });
     }

@@ -85,4 +85,18 @@ class QueueObservabilityIT extends AbstractJobHttpIT {
     private double count(String suffix) {
         return meters.counter("forge.jobs." + suffix).count();
     }
+
+    @Test
+    void clockReversalKeepsTheCommittedOutcomeAndOmitsTheInvalidDuration() {
+        String queue = UUID.randomUUID().toString();
+        jdbc.sql("INSERT INTO jobs(queue, kind) VALUES (:q, 'test')").param("q", queue).update();
+        var job = jobs.claimNext(queue, "worker", Duration.ofMinutes(1)).orElseThrow();
+        jdbc.sql("UPDATE jobs SET started_at=now()+interval '1 minute' WHERE id=:id").param("id", job.id()).update();
+        long timings = meters.timer("forge.job.duration").count();
+        double successes = count("succeeded");
+        assertThat(jobs.complete(job.id(), job.leaseId())).isTrue();
+        assertThat(count("succeeded") - successes).isOne();
+        assertThat(meters.timer("forge.job.duration").count()).isEqualTo(timings);
+        assertThat(jobs.findAttempts(job.id())).hasSize(1);
+    }
 }
