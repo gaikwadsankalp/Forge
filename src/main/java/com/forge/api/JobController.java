@@ -1,6 +1,8 @@
 package com.forge.api;
 
 import java.net.URI;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.UUID;
 
@@ -8,6 +10,7 @@ import com.forge.api.dto.EnqueueRequest;
 import com.forge.api.dto.JobResponse;
 import com.forge.config.ForgeProperties;
 import com.forge.domain.JobAttempt;
+import com.forge.domain.JobStatus;
 import com.forge.service.EnqueueService;
 import com.forge.service.JobAdminService;
 import jakarta.validation.Valid;
@@ -24,6 +27,7 @@ import tools.jackson.databind.ObjectMapper;
 public class JobController {
     public record Enqueued(boolean created, JobResponse job) {}
     public record Details(JobResponse job, List<JobAttempt> attempts) {}
+    public record Page(List<JobResponse> jobs, String nextCursor) {}
 
     private final EnqueueService enqueue;
     private final JobAdminService admin;
@@ -43,6 +47,42 @@ public class JobController {
         var body = new Enqueued(result.created(), JobResponse.from(result.job(), json));
         return result.created() ? ResponseEntity.created(URI.create("/v1/jobs/" + body.job().id())).body(body)
                 : ResponseEntity.ok(body);
+    }
+
+    @GetMapping
+    public Page list(@RequestParam(required = false) String queue, @RequestParam(required = false) String status,
+                     @RequestParam(defaultValue = "50") int limit, @RequestParam(required = false) String cursor) {
+        if (limit < 1 || limit > 200) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Limit must be between 1 and 200.");
+        }
+        if (status != null) {
+            try {
+                JobStatus.fromDatabase(status);
+            } catch (IllegalArgumentException ex) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown job status.");
+            }
+        }
+        Instant created = null;
+        UUID id = null;
+        if (cursor != null) {
+            var parts = cursor.split("~", -1);
+            try {
+                if (parts.length != 2) throw new IllegalArgumentException();
+                created = Instant.parse(parts[0]);
+                id = UUID.fromString(parts[1]);
+                if (!id.toString().equalsIgnoreCase(parts[1])) throw new IllegalArgumentException();
+            } catch (IllegalArgumentException | DateTimeParseException ex) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid job cursor.");
+            }
+        }
+        var rows = admin.list(queue, status, created, id, limit + 1);
+        var jobs = rows.stream().limit(limit).map(job -> JobResponse.from(job, json)).toList();
+        String next = null;
+        if (rows.size() > limit) {
+            var last = rows.get(limit - 1);
+            next = last.createdAt() + "~" + last.id();
+        }
+        return new Page(jobs, next);
     }
 
     @GetMapping("/{id}")

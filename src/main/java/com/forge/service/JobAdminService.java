@@ -1,6 +1,7 @@
 package com.forge.service;
 
 import java.util.List;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -32,6 +33,11 @@ public class JobAdminService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Job not found.");
         }
         throw new ResponseStatusException(HttpStatus.CONFLICT, "Only a dead job can be replayed.");
+    }
+
+    @Transactional(readOnly = true)
+    public List<Job> list(String queue, String status, Instant afterTime, UUID afterId, int limit) {
+        return jobs.list(queue, status, afterTime, afterId, limit);
     }
 
     @Transactional(readOnly = true)

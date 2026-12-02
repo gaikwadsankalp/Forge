@@ -21,7 +21,7 @@ public abstract class AbstractJobHttpIT extends AbstractPostgresIT {
     @Autowired protected ObjectMapper json;
     @Autowired protected JdbcClient jdbc;
 
-    private HttpRequest.Builder request(String path) {
+    protected HttpRequest.Builder request(String path) {
         return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).timeout(Duration.ofSeconds(20));
     }
 
@@ -36,7 +36,11 @@ public abstract class AbstractJobHttpIT extends AbstractPostgresIT {
     }
 
     protected HttpResponse<String> get(String id) throws Exception {
-        return CLIENT.send(request("/v1/jobs/" + id).GET().build(), HttpResponse.BodyHandlers.ofString());
+        return getPath("/v1/jobs/" + id);
+    }
+
+    protected HttpResponse<String> getPath(String path) throws Exception {
+        return CLIENT.send(request(path).GET().build(), HttpResponse.BodyHandlers.ofString());
     }
 
     protected JsonNode body(HttpResponse<String> response) {

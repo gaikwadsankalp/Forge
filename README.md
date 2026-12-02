@@ -51,7 +51,7 @@ Omitting an optional field or supplying JSON null selects its default. `GET /v1/
 
 Invalid input or a malformed UUID returns **400**. An unknown UUID returns **404**. These errors use `application/problem+json` with status, title, detail and instance. Set `forge.api.enabled=false` to disable all job routes.
 
-The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. Collection listing (`GET /v1/jobs` with keyset pagination) remains pending explicit phase assignment.
+The partial unique index enforces idempotent **creation** across API processes. Forge targets at-least-once execution. A handler may run again after failure and must tolerate redelivery. List jobs with `GET /v1/jobs`. Optional `queue` and lowercase `status` filters select matching jobs. Pages contain `jobs` in descending creation time and UUID order. The default limit is 50 (range 1–200). Pass the returned `nextCursor` as `cursor` with the same filters for the next page. A null cursor in the response marks the last page.
 
 ## Worker runtime (T9)
 

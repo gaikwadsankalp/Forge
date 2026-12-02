@@ -159,6 +159,28 @@ public class JdbcJobRepository implements JobRepository {
     }
 
     @Override
+    public List<Job> list(String queue, String status, Instant afterTime, UUID afterId, int limit) {
+        var sql = new StringBuilder("SELECT ").append(COLUMNS).append(" FROM jobs WHERE true");
+        var filters = new java.util.HashMap<String, Object>();
+        if (queue != null) {
+            sql.append(" AND queue = :queue");
+            filters.put("queue", queue);
+        }
+        if (status != null) {
+            sql.append(" AND status = :status");
+            filters.put("status", status);
+        }
+        if (afterTime != null) {
+            sql.append(" AND (created_at, id) < (:created, :id)");
+            filters.put("created", afterTime.atOffset(ZoneOffset.UTC));
+            filters.put("id", afterId);
+        }
+        sql.append(" ORDER BY created_at DESC, id DESC LIMIT :limit");
+        return jdbc.sql(sql.toString()).params(filters).param("limit", limit)
+                .query(JdbcJobRepository::mapJob).list();
+    }
+
+    @Override
     public Optional<Job> findById(UUID id) {
         return jdbc.sql(FIND).param("id", id).query(JdbcJobRepository::mapJob).optional();
     }

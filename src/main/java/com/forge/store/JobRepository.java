@@ -1,6 +1,7 @@
 package com.forge.store;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -15,6 +16,7 @@ public interface JobRepository {
     Optional<Job> findByIdempotencyKey(String queue, String key);
     List<JobAttempt> findAttempts(UUID jobId);
     Optional<Job> findById(UUID id);
+    List<Job> list(String queue, String status, Instant afterTime, UUID afterId, int limit);
     Optional<Job> claimNext(String queue, String workerId, Duration leaseDuration);
     int sweepExpired(int batchSize);
     boolean heartbeat(UUID jobId, UUID leaseId, Duration leaseDuration);

@@ -12,6 +12,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class JobApiIT extends AbstractJobHttpIT {
     @Test
+    void listsFilteredPagesAcrossTimestampTies() throws Exception {
+        String queue = "page-" + UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO jobs(queue, kind, status)
+                VALUES (:queue, 'a', 'ready'), (:queue, 'b', 'ready'), (:queue, 'c', 'dead'),
+                       (:other, 'd', 'ready')
+                """).param("queue", queue).param("other", queue + "-other").update();
+        var ids = jdbc.sql("SELECT id::text FROM jobs WHERE queue=:queue AND status='ready' ORDER BY id DESC")
+                .param("queue", queue).query(String.class).list();
+        String path = "/v1/jobs?limit=1&status=ready&queue=" + queue;
+        var first = body(getPath(path));
+        assertThat(first.get("jobs").size()).isOne();
+        assertThat(first.at("/jobs/0/id").asString()).isEqualTo(ids.getFirst());
+        var second = body(getPath(path + "&cursor=" + first.get("nextCursor").asString()));
+        assertThat(second.get("jobs").size()).isOne();
+        assertThat(second.at("/jobs/0/id").asString()).isEqualTo(ids.getLast());
+        assertThat(second.get("nextCursor").isNull()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cursor=broken", "cursor=now~123", "status=invalid", "limit=201", "limit=0"})
+    void rejectsInvalidListParameters(String query) throws Exception {
+        assertThat(getPath("/v1/jobs?" + query).statusCode()).isEqualTo(400);
+    }
+
+    @Test
     void minimalEnqueueAndGetUseDatabaseAndConfigurationDefaults() throws Exception {
         var response = post("{\"kind\":\"unregistered\"}");
         assertThat(response.statusCode()).isEqualTo(201);
